@@ -1,0 +1,27 @@
+# Logging & tracing configuration for the mqtt_mdns proxy.
+#
+# Auto-discovered by tracing-init: searched upward from the process working
+# directory; deploy next to the binary.
+#
+# Fleet policy: ~/Documents/Projects/Store/docs/guides/logging-policy.md
+# (ERROR = code fix warranted; WARN = zero-at-idle, every WARN carries kind).
+
+[logging]
+# "+g+o" ADDS GELF and OpenTelemetry to the destinations the binary already
+# configures (file + optional console). Use plain letters (e.g. "fgo") to
+# replace them instead.
+destination = "+g+o"
+# Telemetry must never prevent the proxy from starting: a destination that
+# fails to initialize (e.g. unresolvable GELF host) is skipped with a stderr
+# note + a SKIPPED entry in the startup summary, instead of failing init.
+on_destination_error = "skip"
+
+[logging.gelf]
+# logmon-broker GELF ingest (UDP). Adjust per site.
+address = "yuvals-mac-studio.villarakavy.local:12201"
+
+[logging.otel]
+# logmon-broker OTLP ingest — exports spans; required for the MQTT v5
+# traceparent propagation to light up.
+endpoint = "http://yuvals-mac-studio.villarakavy.local:4318"
+transport = "http"

@@ -1,0 +1,32 @@
+[package]
+name = "mqtt_mdns"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+thiserror = "2"
+error-stack = "0.6"
+tokio = { version = "1", features = ["full", "tracing"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rumqttc = { version = "0.25.1", default-features = false }
+rustop = "1.1"
+tracing = "0.1"
+tracing-init = { git = "http://github.com/yuvalrakavy/tracing-init.git", features = ["otel"] }
+built = "0.8"
+mdns-sd = "0.20"
+if-addrs = "0.13"
+percent-encoding = "2"
+hostname = "0.4"
+
+[build-dependencies]
+built = { version = "0.8", features = ["chrono"] }
+
+[dev-dependencies]
+# Integration tests spawn the binary and talk to a real broker + real mDNS.
+# (No lib target, so the test crate needs its own copies of these.)
+tokio = { version = "1", features = ["full"] }
+rumqttc = { version = "0.25.1", default-features = false }
+mdns-sd = "0.20"
+serde_json = "1"
+if-addrs = "0.13"

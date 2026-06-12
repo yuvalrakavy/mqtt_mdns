@@ -1,0 +1,143 @@
+# mqtt_mdns — mDNS proxy fabric over MQTT
+
+Cross-subnet mDNS (DNS-SD / Bonjour / zeroconf) browse and publish, carried over MQTT.
+
+mDNS multicast does not cross subnets. `mqtt_mdns` runs one proxy per subnet; all proxies share
+one MQTT broker and together form a **realm** — a single mDNS-visibility space stitched across
+subnets. Clients never touch mDNS: they declare *intents* over MQTT (browse interests, publish
+requests) and read a retained *catalog* of discovered services. A publisher and a consumer on the
+same subnet is just the private case of the general cross-subnet design.
+
+```text
+ subnet A                      MQTT broker                      subnet B
+┌───────────────┐      ┌───────────────────────┐      ┌───────────────┐
+│ mqtt_mdns (pa)│ ⇄    │ {realm}/Interest/...  │    ⇄ │ mqtt_mdns (pb)│
+│  mDNS ⇄ MQTT  │      │ {realm}/Publish/...   │      │  mDNS ⇄ MQTT  │
+└──────┬────────┘      │ {realm}/Service/...   │      └──────┬────────┘
+       ▼               │ {realm}/Active/...    │             ▼
+  AirPlay speakers,    └──────────┬────────────┘        printers, TVs,
+  printers, ...                   ⇄                     HomeTouch panels...
+                          any MQTT client
+                  (browse the catalog / publish services)
+```
+
+## The topic contract
+
+`{realm}` is the configurable topic root (default `Mdns`) — multiple realms coexist on one
+broker without interference. *Intents are realm-wide and belong to no proxy; only observations
+carry a proxy origin.*
+
+| Topic | Who writes | Payload |
+|---|---|---|
+| `{realm}/Active/{proxy}` | proxy | `"true"`/`"false"` — liveness (retained, MQTT last-will). Gate your reads of a proxy's `Service/` entries on it |
+| `{realm}/Interest/{type}/{consumer}` | client | retained JSON `{}` — proxies browse the union of interests per type; clear (zero-length retained) to withdraw |
+| `{realm}/Publish/{type}/{instance}` | client | retained JSON request (below) — **one request, realm-wide**: every proxy advertises it on its own subnet |
+| `{realm}/Service/{type}/{instance}/{proxy}` | proxy | retained JSON `{name, host, port, addrs[], txt}` — a discovered instance as seen by `{proxy}`; removal = retained clear |
+| `{realm}/Event/{type}/{instance}/{proxy}` | proxy | non-retained removal event `{reason: "removed"\|"swept"\|"withdrawn"}` |
+
+- `{type}` is the bare DNS-SD form (`_raop._tcp` — no domain, no trailing dot).
+- `{instance}` topic segments are percent-encoded derived keys; the **payload `name` is the
+  authoritative raw instance name** (mDNS names may contain `/`, `+`, `#`, anything).
+- All topics QoS 1. Zero-length payload on a retained intent topic means removal.
+
+### Browsing (e.g. find all AirPlay speakers, all subnets)
+
+```text
+publish retained:  Mdns/Interest/_raop._tcp/my-client   ←  {}
+subscribe:         Mdns/Service/_raop._tcp/#
+```
+
+The retained catalog arrives immediately on subscribe; updates and removals follow live. Without
+at least one interest in a type, that type's catalog is empty by design — the catalog reflects
+active browsing.
+
+### Publishing a service
+
+```json
+// retained → Mdns/Publish/_myservice._tcp/My%20Service
+{
+  "name": "My Service",
+  "port": 2000,
+  "addrs": ["10.0.2.7"],
+  "txt": {"version": "1"},
+  "gates": [{"topic": "MySystem/Active/me", "value": "true"}]
+}
+```
+
+Addresses are always explicit (MQTT has no source address to infer from). Every proxy in the
+realm registers the service on its subnet — proxy registration for a foreign address is the
+normal case.
+
+**Gates** control the advertisement lifetime. Each gate is a `(topic, value)` pair, evaluated
+non-latching: ON iff the last message seen on the topic equals the value, and ON while the topic
+has delivered nothing. The service is advertised while **at least one** gate is ON; zero gates =
+durable. The canonical pattern: point a gate at your own MQTT last-will topic — your service is
+withdrawn (mDNS goodbye on every subnet) when you die, and re-advertised when your birth message
+returns, with no re-request. Gate topics are absolute broker topics, deliberately not
+realm-relative, so an intermediary can register a service gated on the *target's* liveness and
+exit. Retained gate topics are the supported agreement pattern (all proxies evaluate them
+identically); non-retained gates are per-proxy best-effort.
+
+## Proxy identity
+
+- Default proxy id = the served interface's IPv4 subnet, topic-encoded: `10.0.2.0-24`
+  (self-documenting origin labels). `--proxy-id` overrides — recommended for production.
+- MQTT client id = `{realm}-{proxy}` (client ids are broker-scoped; realms may share a broker).
+- One proxy per subnet (two would fight mDNS name-conflict resolution over the same
+  registrations). A duplicate-id start is refused via a probe-connection check of the retained
+  `Active` value.
+- Renaming/renumbering orphans the old id's retained entries — clean up with
+  `--cleanup <old-id>`.
+
+## Running
+
+```text
+mqtt_mdns <broker[:port]> [options]
+
+--realm <name>       realm name (topic root + client-id prefix), default Mdns
+--proxy-id <id>      proxy id, default: served interface's IPv4 subnet
+--interface <name>   interface to serve; auto-selected only when exactly one
+                     IPv4 candidate exists (refuses with a list otherwise)
+--cleanup <old-id>   clear a retired proxy id's retained entries, then exit
+```
+
+Examples:
+
+```sh
+mqtt_mdns localhost                      # zero-config single-NIC host
+mqtt_mdns 10.0.1.5 --proxy-id tlv        # production deployment
+mqtt_mdns 10.0.1.5 --cleanup 10.0.3.0-24 # retire an old id
+```
+
+Logging/tracing follow the fleet policy via `logging.toml` next to the binary (GELF + OTLP to
+logmon; auto-discovered by `tracing-init`). Outgoing publishes carry a W3C `traceparent` MQTT v5
+user-property when a trace is active.
+
+## Building and testing
+
+```sh
+cargo build --release
+cargo test            # unit tests (no environment needed)
+cargo test --test fabric   # integration: needs an MQTT broker at localhost:1883
+                           # and real mDNS (multicast) on a local interface
+```
+
+The integration suite spawns real proxy processes, a real mDNS peer (a second `mdns-sd`
+instance), and exercises the full contract: liveness LWT, interest→catalog round-trips, publish
+gating and recovery, request updates, interest withdrawal, restart sweep, duplicate-id guard,
+`--cleanup`, two-proxy fabrics, and topic-hostile instance names. Each test runs in its own
+throwaway realm, so a shared broker is safe.
+
+## Design notes
+
+- Registrar and browser are separate `mdns-sd` daemons, so fabric-published services are
+  discovered back into the catalog through real mDNS like any native hardware.
+- Re-registering a fullname immediately after unregistering it makes RFC 6762 probing race the
+  proxy's own goodbye (the service gets renamed `Name (2)`) — registrations within 2 s of an
+  unregister are deferred briefly.
+- A proxy's graceful shutdown publishes `Active=false` (drained to broker-ack) but leaves its
+  retained catalog in place: a proxy bounce must not make every service "disappear" realm-wide.
+  Consumers gate on `Active`; the startup sweep reconciles stale entries.
+
+This replaces the original Go `mdnsProxy` (TCP/XML protocol). Full design history and contract
+rationale: `docs/superpowers/specs/2026-06-12-mqtt-mdns-bridge-design.md` in the Store repo.
