@@ -1,9 +1,12 @@
 //! The maintenance connections under saturation (Store no-hang §14.3, mqtt_mdns): `--cleanup`
-//! must poll while it publishes its clears, and end within its bound.
+//! must poll while it publishes its clears, and end within its bound. And the proxy's pump, which
+//! keeps one event loop across reconnects.
 
 use std::time::Duration;
 
 use mqtt_test_broker::FakeBroker;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::task::JoinHandle;
 
 use super::*;
 
@@ -35,6 +38,97 @@ fn a_backlog_past_high_water_is_flagged_once_and_cleared_when_it_drains() {
     assert!(backlog.high_since.lock().unwrap().is_some(), "cleared above the low-water mark");
     backlog.popped();
     assert!(backlog.high_since.lock().unwrap().is_none(), "not cleared at the low-water mark");
+}
+
+/// A TCP relay between the client and the broker that a test can cut, as a network fault would:
+/// the client sees its connection drop, and reconnects through the relay.
+struct Relay {
+    port: u16,
+    links: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.task.abort();
+        self.cut();
+    }
+}
+
+impl Relay {
+    async fn start(upstream: String) -> Relay {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind the relay");
+        let port = listener.local_addr().expect("the relay's address").port();
+        let links = Arc::new(Mutex::new(Vec::new()));
+        let held = links.clone();
+        let task = tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let upstream = upstream.clone();
+                let link = tokio::spawn(async move {
+                    if let Ok(mut server) = TcpStream::connect(&upstream).await {
+                        let _ = server.set_nodelay(true);
+                        let _ = client.set_nodelay(true);
+                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
+                    }
+                });
+                held.lock().unwrap().push(link);
+            }
+        });
+        Relay { port, links, task }
+    }
+
+    /// Drop every open connection through the relay.
+    fn cut(&self) {
+        for link in self.links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+    }
+}
+
+/// rumqttc 0.25 stops taking requests while a packet-id collision stands (a QoS 1 publish whose
+/// id is still in flight), until that id's PUBACK arrives. A connection lost meanwhile is cleaned
+/// up without the collision: the in-flight publishes are dropped by the reconnect (the broker
+/// keeps no session), so that PUBACK never comes, and the proxy's event loop never takes another
+/// request — no publish, no subscription, for good, while it goes on reconnecting. A subscription
+/// made while publishes await their acks makes such a collision: it takes a packet id without
+/// counting toward the in-flight limit, so the ids wrap onto a publish still in flight — the
+/// service's subscriptions on every CONNACK, against a slow broker.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_collision_standing_when_the_connection_drops_does_not_stop_the_event_loop_for_good() {
+    let broker = FakeBroker::start_with_receive_max(2).await;
+    let relay = Relay::start(broker.address()).await;
+    let mut options = MqttOptions::new("collision", "127.0.0.1", relay.port);
+    options.set_keep_alive(Duration::from_secs(5));
+    let (client, events) = AsyncClient::new(options, 10);
+
+    // Queued before the first poll, so the event loop takes them back to back once connected:
+    // `a` takes packet id 1 (its ack held), the subscription 2, and `b` wraps to 1 — a collision,
+    // standing while `a`'s ack is held.
+    broker.hold_acks();
+    client.try_publish("t/a", QoS::AtLeastOnce, false, "a").expect("queue a");
+    client.try_subscribe("t/s", QoS::AtLeastOnce).expect("queue the subscription");
+    client.try_publish("t/b", QoS::AtLeastOnce, false, "b").expect("queue b");
+    let (_pump, _incoming) = Pump::start(events, OnError::Retry);
+    assert!(broker.wait_for_subscription("t/s", Duration::from_secs(10)).await, "the client never subscribed");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        broker.received_on("t/b").is_empty(),
+        "`b` was sent, so no collision stood and this test proves nothing"
+    );
+
+    relay.cut();
+    assert!(
+        broker.wait_until(Duration::from_secs(5), |b| b.connections() >= 2).await,
+        "the pump never reconnected"
+    );
+    broker.release_acks();
+    client.try_publish("t/c", QoS::AtLeastOnce, false, "c").expect("queue c");
+    let sent = broker.wait_until(Duration::from_secs(10), |b| !b.received_on("t/c").is_empty()).await;
+    assert!(
+        sent,
+        "nothing was sent after the reconnect: the collision standing at the drop outlived it, and the event loop \
+         takes no request while one stands"
+    );
 }
 
 /// The duplicate-id probe, on its pump: it reads a retained `Active` the broker hands it.

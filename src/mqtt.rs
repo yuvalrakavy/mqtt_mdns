@@ -4,7 +4,7 @@
 
 use rumqttc::v5::mqttbytes::v5::{LastWill, Packet, Publish};
 use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions};
+use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Request};
 use rumqttc::Outgoing;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -151,6 +151,14 @@ impl Pump {
                     Err(e) => match on_error {
                         OnError::End => PumpEvent::Ended(e.to_string()),
                         OnError::Retry => {
+                            // rumqttc 0.25's clean-up after a failed poll moves the in-flight
+                            // publishes to `pending` but leaves a packet-id collision standing,
+                            // and while one stands the event loop takes no request — waiting for
+                            // a PUBACK that cannot come once the connection is gone. Move it with
+                            // the rest (`MqttState::clean`). (`End` never polls this loop again.)
+                            if let Some(publish) = events.state.collision.take() {
+                                events.pending.push_back(Request::Publish(publish));
+                            }
                             warn!(kind = "mqtt_connection_error", error = %e, "event loop error; retrying");
                             tokio::time::sleep(RETRY).await;
                             continue;

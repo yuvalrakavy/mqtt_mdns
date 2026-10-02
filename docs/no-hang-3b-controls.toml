@@ -65,6 +65,18 @@ argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin
 expect_text = "the cleanup had not failed 5 s past its 5 s bound"
 guard       = "cleanup_bounded"
 
+# rumqttc's collision left standing across a reconnect: the proxy's pump (`OnError::Retry`) no
+# longer moves it out.
+[[control]]
+name        = "the_collision_outlives_the_reconnect"
+file        = "src/mqtt.rs"
+anchor      = '''if let Some(publish) = events.state.collision.take() {'''
+replacement = '''if let Some(publish) = None::<rumqttc::v5::mqttbytes::v5::Publish> {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_collision_standing_when_the_connection_drops"]
+expect_text = "nothing was sent after the reconnect"
+guard       = "collision_cleared_on_error"
+
 [[control]]
 name        = "the_backlog_never_raises_its_warn"
 file        = "src/mqtt.rs"
