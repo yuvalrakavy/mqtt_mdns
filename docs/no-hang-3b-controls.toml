@@ -43,6 +43,20 @@ argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin
 expect_text = "the last Active publish was not a retained"
 guard       = "shutdown_polls_while_it_flushes"
 
+# The shutdown's flush cut short is a WARN again (re-review D3: what holds it is the broker,
+# whose outage is logged already).
+[[control]]
+name        = "the_shutdown_cut_is_a_warn"
+file        = "src/service.rs"
+anchor      = '''            info!(
+                kind = "bridge_shutdown_cut",'''
+replacement = '''            warn!(
+                kind = "bridge_shutdown_cut",'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "shutdown_against_a_stalled_broker"]
+expect_text = "one INFO `bridge_shutdown_cut` and no WARN were expected"
+guard       = "shutdown_cut_is_info"
+
 [[control]]
 name        = "the_cleanup_has_no_pump"
 file        = "src/mqtt.rs"
@@ -77,27 +91,170 @@ argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin
 expect_text = "nothing was sent after the reconnect"
 guard       = "collision_cleared_on_error"
 
-# What the last connection had not delivered is dropped at the next CONNACK, as rumqttc does.
+# Round 1's replay restored (re-review D1): the pump keeps what the dropped connection had not
+# delivered, the last retained publish per topic and every other request, and hands it to the
+# next connection — in rumqttc's packet-id order, so a wrapped older value goes out last.
 [[control]]
-name        = "the_replay_is_dropped"
+name        = "the_pump_replays_what_the_drop_lost"
 file        = "src/mqtt.rs"
-anchor      = '''                        events.pending = std::mem::take(&mut replay);'''
-replacement = '''                        replay.clear(); // CONTROL: rumqttc's clean start drops it'''
+anchor      = '''            let mut dropped: BTreeSet<String> = BTreeSet::new();
+            loop {
+                // WAIT: mqtt-poll
+                let event = match events.poll().await {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        outage.connected(std::time::Instant::now());
+                        PumpEvent::Connected {
+                            dropped: std::mem::take(&mut dropped).into_iter().collect(),
+                        }
+                    }'''
+replacement = '''            let mut dropped: BTreeSet<String> = BTreeSet::new();
+            // CONTROL: the replay of round 1.
+            let mut replay: std::collections::VecDeque<Request> = std::collections::VecDeque::new();
+            loop {
+                if !events.pending.is_empty() {
+                    for mut request in events.pending.drain(..) {
+                        if let Request::Publish(publish) = &mut request {
+                            publish.pkid = 0;
+                        }
+                        replay.push_back(request);
+                    }
+                    let mut seen = std::collections::HashSet::new();
+                    let mut kept = std::collections::VecDeque::new();
+                    while let Some(request) = replay.pop_back() {
+                        if let Request::Publish(publish) = &request {
+                            if publish.retain && !seen.insert(publish.topic.clone()) {
+                                continue;
+                            }
+                        }
+                        kept.push_front(request);
+                    }
+                    replay = kept;
+                }
+                // WAIT: mqtt-poll
+                let event = match events.poll().await {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        outage.connected(std::time::Instant::now());
+                        events.pending = std::mem::take(&mut replay);
+                        PumpEvent::Connected {
+                            dropped: std::mem::take(&mut dropped).into_iter().collect(),
+                        }
+                    }'''
 target      = "command"
-argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "what_was_queued_when_the_connection_dropped"]
-expect_text = "when the connection dropped were never sent on the next one"
-guard       = "undelivered_requests_replayed"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_newer_retained_value_in_flight_at_a_drop"]
+expect_text = "an older value was sent after the newer one"
+guard       = "no_replay_of_lost_publishes"
 
-# Every retained publish kept, however many supersede it: a flapping broker grows the replay.
+# The same replay, which sent a subscription queued at the drop again (re-review D2).
 [[control]]
-name        = "the_replay_keeps_every_retained_publish"
+name        = "the_pump_replays_a_queued_subscription"
 file        = "src/mqtt.rs"
-anchor      = '''            if publish.retain && !seen.insert(publish.topic.clone()) {'''
-replacement = '''            if false && !seen.insert(publish.topic.clone()) {'''
+anchor      = '''            let mut dropped: BTreeSet<String> = BTreeSet::new();
+            loop {
+                // WAIT: mqtt-poll
+                let event = match events.poll().await {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        outage.connected(std::time::Instant::now());
+                        PumpEvent::Connected {
+                            dropped: std::mem::take(&mut dropped).into_iter().collect(),
+                        }
+                    }'''
+replacement = '''            let mut dropped: BTreeSet<String> = BTreeSet::new();
+            // CONTROL: the replay of round 1, subscriptions included.
+            let mut replay: std::collections::VecDeque<Request> = std::collections::VecDeque::new();
+            loop {
+                if !events.pending.is_empty() {
+                    for mut request in events.pending.drain(..) {
+                        if let Request::Publish(publish) = &mut request {
+                            publish.pkid = 0;
+                        }
+                        replay.push_back(request);
+                    }
+                }
+                // WAIT: mqtt-poll
+                let event = match events.poll().await {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        outage.connected(std::time::Instant::now());
+                        events.pending = std::mem::take(&mut replay);
+                        PumpEvent::Connected {
+                            dropped: std::mem::take(&mut dropped).into_iter().collect(),
+                        }
+                    }'''
 target      = "command"
-argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "the_replay_keeps_the_last_retained_publish_per_topic"]
-expect_text = "\"A=1\""
-guard       = "replay_bounded_by_state"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_subscription_queued_at_a_drop"]
+expect_text = "the pump sent again a subscription its last connection had not delivered"
+guard       = "no_replay_of_lost_subscriptions"
+
+# The pump no longer names what a drop lost: its owner cannot republish it.
+[[control]]
+name        = "the_lost_topics_are_not_named"
+file        = "src/mqtt.rs"
+anchor      = '''                                        dropped.insert(
+                                            String::from_utf8_lossy(&publish.topic).into_owned(),
+                                        );'''
+replacement = '''                                        let _ = &publish.topic; // CONTROL: not named'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "what_a_dropped_connection_lost_is_named"]
+expect_text = "as lost — the 6 retained topics in flight or queued at the drop"
+guard       = "lost_topics_named"
+
+# The service ignores the lost topics its catalog no longer holds: a removal whose clear went down
+# with the connection stays retained.
+[[control]]
+name        = "the_lost_clear_is_not_sent_again"
+file        = "src/service.rs"
+anchor      = '''                    publishes.push((topic, Vec::new()));'''
+replacement = '''                    let _ = topic; // CONTROL: the clear is not sent again'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_clear_lost_with_its_connection"]
+expect_text = "the clear queued when the connection dropped never reached the broker after the reconnect"
+guard       = "lost_clear_resent"
+
+[[control]]
+name        = "the_lost_clear_is_not_queued_again"
+file        = "src/service.rs"
+anchor      = '''                    publishes.push((topic, Vec::new()));'''
+replacement = '''                    let _ = topic; // CONTROL: the clear is not sent again'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_lost_publish_gets_the_models_value"]
+expect_text = "and a clear for the lost topic the catalog no longer holds, were expected"
+guard       = "lost_clear_queued"
+
+# Nothing republishes the catalog on a reconnect (F4): a broker that lost its retained data never
+# gets it back while no entry changes.
+[[control]]
+name        = "the_catalog_is_not_republished"
+file        = "src/service.rs"
+anchor      = '''        self.republish_catalog(dropped).await;'''
+replacement = '''        let _ = dropped; // CONTROL: no republish'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_broker_that_lost_its_retained_catalog"]
+expect_text = "the restarted broker never got the proxy's catalog entry back"
+guard       = "catalog_republished_on_connack"
+
+# `Active=true` announced before the subscriptions, as before (F4).
+[[control]]
+name        = "active_is_announced_before_the_subscriptions"
+file        = "src/service.rs"
+anchor      = '''        // WAIT: mqtt-request
+        self.subscribe(&topics::interest_filter(&self.cfg.realm)).await;'''
+replacement = '''        publish_active(&self.client, &self.cfg.realm, &self.cfg.proxy, true).await; // CONTROL
+        // WAIT: mqtt-request
+        self.subscribe(&topics::interest_filter(&self.cfg.realm)).await;'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "every_connect_subscribes_then_announces"]
+expect_text = "the subscriptions, then Active=true, then the catalog were expected"
+guard       = "active_after_the_subscriptions"
+
+# Every reconnect an INFO again: an INFO per cycle of a broker that keeps dropping the proxy.
+[[control]]
+name        = "the_reconnect_is_an_info"
+file        = "src/service.rs"
+anchor      = '''            debug!(kind = "mqtt_connected", proxy = %self.cfg.proxy, "connected to broker again");'''
+replacement = '''            info!(kind = "mqtt_connected", proxy = %self.cfg.proxy, "connected to broker again");'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "every_connect_subscribes_then_announces"]
+expect_text = "INFO for the first, DEBUG after"
+guard       = "reconnect_is_debug"
 
 [[control]]
 name        = "the_backlog_never_raises_its_warn"
@@ -153,10 +310,10 @@ name        = "a_failed_attempt_is_a_warn"
 file        = "src/mqtt.rs"
 anchor      = '''        } else {
             debug!(
-                kind = "mqtt_connection_error",'''
+                kind = "connection_lost",'''
 replacement = '''        } else {
             warn!(
-                kind = "mqtt_connection_error",'''
+                kind = "connection_lost",'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_short_broker_outage_is_info"]
 expect_text = "a few seconds' outage"
@@ -168,10 +325,10 @@ name        = "every_attempt_is_an_info"
 file        = "src/mqtt.rs"
 anchor      = '''        } else {
             debug!(
-                kind = "mqtt_connection_error",'''
+                kind = "connection_lost",'''
 replacement = '''        } else {
             info!(
-                kind = "mqtt_connection_error",'''
+                kind = "connection_lost",'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_short_broker_outage_is_info", "an_outage_warns_once_past_its_threshold"]
 expect_text = "only its first should be, the rest"
@@ -200,14 +357,96 @@ argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin
 expect_text = "and 0 recovery record(s)"
 guard       = "outage_outlives_sessions"
 
-# SIGTERM unhandled, as before the fix: the signal ends the (test) process on the spot.
+# A CONNACK ends the outage again, before any proof of life (re-review D3, F2): a broker that
+# accepts and drops each connection is an INFO pair per cycle, and never the WARN.
+[[control]]
+name        = "a_connack_ends_the_outage"
+file        = "src/mqtt.rs"
+anchor      = '''    fn connected(&mut self, now: std::time::Instant) {
+        if self.since.is_some() {
+            self.connected_at = Some(now);
+        }
+    }'''
+replacement = '''    fn connected(&mut self, now: std::time::Instant) {
+        // CONTROL: a CONNACK ends the outage, as before.
+        self.connected_at = Some(now);
+        self.alive();
+    }'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_broker_that_accepts_and_drops_each_connection"]
+expect_text = "logged 60 recoveries"
+guard       = "outage_ends_on_proof_of_life"
+
+# The outage's first attempt keeps its old kind (re-review D3): the fleet's is `connection_lost`.
+[[control]]
+name        = "the_outage_start_keeps_its_old_kind"
+file        = "src/mqtt.rs"
+anchor      = '''            info!(
+                kind = "connection_lost",'''
+replacement = '''            info!(
+                kind = "mqtt_connection_error",'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_broker_that_accepts_and_drops_each_connection"]
+expect_text = "`connection_lost`, then `external_failure` with its"
+guard       = "outage_kinds"
+
+# Neither stop signal handled during the startup, as before the fix (F3: the old code installed
+# them when the service's select first polled): SIGTERM kills the proxy stuck starting.
+[[control]]
+name        = "the_stop_signals_are_not_registered_at_the_start"
+file        = "src/main.rs"
+anchor      = '''        let interrupt = install(SignalKind::interrupt(), "SIGINT");
+        let terminate = install(SignalKind::terminate(), "SIGTERM");'''
+replacement = '''        let (interrupt, terminate): (Option<Signal>, Option<Signal>) = (None, None); // CONTROL
+        let _ = &mut install;'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_stop_while_the_startup_is_stuck"]
+expect_text = "killed by the signal, its stop handlers were not"
+guard       = "stop_signals_first"
+
+# The logging started on the main thread, as before: a stop cannot preempt a start stuck in the
+# filesystem (F1, F3).
+[[control]]
+name        = "the_logging_start_is_not_preemptible"
+file        = "src/main.rs"
+anchor      = '''        started = tokio::task::spawn_blocking(start_logging) => started,'''
+replacement = '''        started = async { Ok::<_, tokio::task::JoinError>(start_logging()) } => started, // CONTROL'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_stop_while_the_startup_is_stuck"]
+expect_text = "the proxy was still running 10 s after SIGTERM"
+guard       = "logging_start_preemptible"
+
+# The runtime dropped, as `#[tokio::main]` did (F1): its drop waits for the thread stuck in the
+# filesystem, for good.
+[[control]]
+name        = "the_runtime_is_dropped"
+file        = "src/main.rs"
+anchor      = '''    runtime.shutdown_timeout(RUNTIME_SHUTDOWN);'''
+replacement = '''    drop(runtime); // CONTROL: a runtime's drop waits for every thread'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_stop_while_the_startup_is_stuck"]
+expect_text = "the proxy was still running 10 s after SIGTERM"
+guard       = "runtime_end_bounded"
+
+# SIGINT unhandled: the signal ends the (test) process on the spot.
+[[control]]
+name        = "sigint_is_not_handled"
+file        = "src/main.rs"
+anchor      = '''        let interrupt = install(SignalKind::interrupt(), "SIGINT");'''
+replacement = '''        let interrupt: Option<Signal> = None; // CONTROL'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigint_and_sigterm_start_the_stop"]
+expect_text = "SIGINT: interrupt"
+guard       = "sigint_handled"
+
+# SIGTERM unhandled, as before 3b: the signal ends the (test) process on the spot.
 [[control]]
 name        = "sigterm_is_not_handled"
 file        = "src/main.rs"
-anchor      = '''    let mut sigterm = match signal(SignalKind::terminate()) {'''
-replacement = '''    let mut sigterm = match Err::<tokio::signal::unix::Signal, _>(std::io::Error::other("CONTROL")) {'''
+anchor      = '''        let terminate = install(SignalKind::terminate(), "SIGTERM");'''
+replacement = '''        let terminate: Option<Signal> = None; // CONTROL'''
 target      = "command"
-argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigterm_starts_the_shutdown"]
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigint_and_sigterm_start_the_stop"]
 expect_text = "SIGTERM: termination signal"
 guard       = "sigterm_handled"
 
@@ -215,11 +454,11 @@ guard       = "sigterm_handled"
 [[control]]
 name        = "sigterm_is_swallowed"
 file        = "src/main.rs"
-anchor      = '''        Some(()) = async { sigterm.as_mut()?.recv().await } => {'''
-replacement = '''        Some(()) = async { sigterm.as_mut()?; None::<()> } => {'''
+anchor      = '''            Some(()) = async { terminate.as_mut()?.recv().await } => "SIGTERM",'''
+replacement = '''            Some(()) = async { terminate.as_mut()?; None::<()> } => "SIGTERM",'''
 target      = "command"
-argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigterm_starts_the_shutdown"]
-expect_text = "SIGTERM did not start the shutdown within 5 s"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigint_and_sigterm_start_the_stop"]
+expect_text = "SIGTERM did not start the stop within 5 s"
 guard       = "sigterm_starts_the_shutdown"
 
 # `on_destination_error` no longer pinned in code: a logging.toml saying "fail" makes one failing
@@ -232,7 +471,7 @@ anchor      = '''        .on_destination_error(OnDestinationError::Skip)
 replacement = '''        .on_destination_error(OnDestinationError::Fail) // CONTROL
 '''
 target      = "command"
-argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup"]
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_log_destination_that_cannot_start"]
 expect_text = "the file destination failing stopped the others"
 guard       = "destination_errors_skipped"
 
@@ -269,3 +508,17 @@ target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "wait_registry"]
 expect_text = "`.subscribe(..).await` on a receiver other than `self`"
 guard       = "collision_declared"
+
+# The runtime's end undeclared as a blocking call: its tag covers no wait, and the registry no
+# longer says what bounds the process's exit.
+[[control]]
+name        = "the_runtime_end_is_undeclared"
+file        = "docs/wait-registry.md"
+anchor      = '''blocking-methods = shutdown_timeout
+'''
+replacement = '''# CONTROL: blocking-methods undeclared
+'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "wait_registry"]
+expect_text = "`// WAIT: runtime-shutdown` covers no wait"
+guard       = "runtime_end_registered"

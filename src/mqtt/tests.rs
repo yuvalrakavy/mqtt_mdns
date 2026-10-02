@@ -5,10 +5,9 @@
 use std::time::Duration;
 
 use mqtt_test_broker::FakeBroker;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
 
 use super::*;
+use crate::test_relay::Relay;
 
 #[test]
 fn broker_parsing() {
@@ -149,59 +148,6 @@ async fn unread_publishes_at_the_connections_end_are_counted_and_close_the_episo
     );
 }
 
-/// A TCP relay between the client and the broker that a test can cut, as a network fault would:
-/// the client sees its connection drop, and reconnects through the relay.
-struct Relay {
-    port: u16,
-    links: Arc<Mutex<Vec<JoinHandle<()>>>>,
-    task: JoinHandle<()>,
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        self.task.abort();
-        self.cut();
-    }
-}
-
-impl Relay {
-    async fn start(upstream: String) -> Relay {
-        Relay::start_on(0, upstream).await
-    }
-
-    /// A relay on `port` (0: an ephemeral one) — the port of a relay dropped before, to bring a
-    /// broker back where its clients look for it.
-    async fn start_on(port: u16, upstream: String) -> Relay {
-        let listener = TcpListener::bind(("127.0.0.1", port))
-            .await
-            .expect("bind the relay");
-        let port = listener.local_addr().expect("the relay's address").port();
-        let links = Arc::new(Mutex::new(Vec::new()));
-        let held = links.clone();
-        let task = tokio::spawn(async move {
-            while let Ok((mut client, _)) = listener.accept().await {
-                let upstream = upstream.clone();
-                let link = tokio::spawn(async move {
-                    if let Ok(mut server) = TcpStream::connect(&upstream).await {
-                        let _ = server.set_nodelay(true);
-                        let _ = client.set_nodelay(true);
-                        let _ = tokio::io::copy_bidirectional(&mut client, &mut server).await;
-                    }
-                });
-                held.lock().unwrap().push(link);
-            }
-        });
-        Relay { port, links, task }
-    }
-
-    /// Drop every open connection through the relay.
-    fn cut(&self) {
-        for link in self.links.lock().unwrap().drain(..) {
-            link.abort();
-        }
-    }
-}
-
 /// rumqttc 0.25 stops taking requests while a packet-id collision stands (a QoS 1 publish whose
 /// id is still in flight), until that id's PUBACK arrives. A connection lost meanwhile is cleaned
 /// up without the collision: the in-flight publishes are dropped by the reconnect (the broker
@@ -267,120 +213,206 @@ async fn a_collision_standing_when_the_connection_drops_does_not_stop_the_event_
     );
 }
 
+/// Wait for the pump's next `Connected`, past whatever it forwards first.
+async fn next_connected(incoming: &mut Incoming, within: Duration) -> Option<PumpEvent> {
+    timeout(within, async {
+        loop {
+            match incoming.recv().await {
+                Some(event @ PumpEvent::Connected { .. }) => return Some(event),
+                None => return None,
+                Some(_) => {}
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// rumqttc 0.25's clean-up after a failed poll moves every in-flight publish, and every request
 /// still queued in its channel, to its `pending` queue — and its next connection clears `pending`,
 /// since a clean start has no session to resume. So whatever the proxy had asked for when its
-/// connection dropped was dropped with it: catalog entries and clears silently missing from the
-/// retained catalog, for good (the service publishes an entry only when it changes). The pump
-/// keeps them, and hands them to the next connection.
+/// connection dropped is lost: catalog entries and clears missing from the retained catalog for
+/// good, since the service publishes an entry only when it changes. The pump does not send them
+/// again (rumqttc hands them back out of order: see the next test); it names the retained topics
+/// they were for in the next `Connected`, for the owner to republish its own state.
 #[tokio::test(flavor = "multi_thread")]
-async fn what_was_queued_when_the_connection_dropped_is_sent_on_the_next() {
+async fn what_a_dropped_connection_lost_is_named_to_its_owner_and_not_sent_again() {
     const QUEUED: usize = 6;
     let broker = FakeBroker::start_with_receive_max(2).await;
     let relay = Relay::start(broker.address()).await;
-    let mut options = MqttOptions::new("replay", "127.0.0.1", relay.port);
+    let mut options = MqttOptions::new("lost", "127.0.0.1", relay.port);
     options.set_keep_alive(Duration::from_secs(5));
     let (client, events) = AsyncClient::new(options, 10);
     let (_pump, mut incoming) = Pump::start(events, OnError::Retry);
-    let connected = timeout(Duration::from_secs(10), incoming.recv()).await;
     assert!(
-        matches!(connected, Ok(Some(PumpEvent::Connected))),
+        next_connected(&mut incoming, Duration::from_secs(10)).await.is_some(),
         "the pump never connected"
     );
 
-    // Two publishes go in flight, their acks held; the rest wait in the request channel.
+    // Two publishes go in flight, their acks held; the rest wait in the request channel, a
+    // non-retained event among them.
     broker.hold_acks();
-    let topics: Vec<String> = (0..QUEUED).map(|i| format!("NoHang/replay/{i}")).collect();
+    let topics: Vec<String> = (0..QUEUED).map(|i| format!("NoHang/lost/{i}")).collect();
     for topic in &topics {
         client
             .try_publish(topic.clone(), QoS::AtLeastOnce, true, "x")
             .expect("queue a publish");
     }
+    client
+        .try_publish("NoHang/lost/event", QoS::AtLeastOnce, false, "e")
+        .expect("queue an event");
     let held = broker
         .wait_until(Duration::from_secs(5), |b| b.held_acks() == 2)
         .await;
     assert!(held, "the broker is not holding two acks");
 
     relay.cut();
-    let reconnected = timeout(Duration::from_secs(10), async {
-        loop {
-            if let Some(PumpEvent::Connected) | None = incoming.recv().await {
-                break;
-            }
-        }
-    })
-    .await;
-    assert!(reconnected.is_ok(), "the pump never reconnected");
-    broker.release_acks();
-
-    // Each queued publish arrives after the reconnect; the two in flight at the drop arrive again.
-    let arrived = |b: &FakeBroker| {
-        topics
-            .iter()
-            .enumerate()
-            .filter(|(i, t)| b.received_on(t).len() >= if *i < 2 { 2 } else { 1 })
-            .count()
+    let reconnected = next_connected(&mut incoming, Duration::from_secs(10)).await;
+    let dropped = match reconnected {
+        Some(PumpEvent::Connected { dropped }) => dropped,
+        _ => panic!("the pump never reconnected"),
     };
-    broker
-        .wait_until(Duration::from_secs(10), |b| arrived(b) == QUEUED)
-        .await;
-    let missing: Vec<&String> = topics
+    assert!(
+        dropped == topics,
+        "the reconnect named {dropped:?} as lost — the {QUEUED} retained topics in flight or queued at the drop, and \
+         only those, were expected"
+    );
+    broker.release_acks();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let sent_again: Vec<&String> = topics
         .iter()
         .enumerate()
-        .filter(|(i, t)| broker.received_on(t).len() < if *i < 2 { 2 } else { 1 })
+        .filter(|(i, t)| broker.received_on(t).len() > usize::from(*i < 2))
         .map(|(_, t)| t)
         .collect();
     assert!(
-        missing.is_empty(),
-        "{} of the {QUEUED} publishes queued or in flight when the connection dropped were never sent on the \
-         next one: {missing:?}",
-        missing.len()
+        sent_again.is_empty() && broker.received_on("NoHang/lost/event").is_empty(),
+        "the pump sent again what its last connection had not delivered: {sent_again:?}"
     );
 }
 
-/// What a pump keeps for the next connection holds the last retained publish per topic and
-/// every other request, in order: a flapping broker cannot grow it past the proxy's state.
-#[test]
-fn the_replay_keeps_the_last_retained_publish_per_topic() {
-    use rumqttc::v5::mqttbytes::v5::{Filter, Subscribe};
-    let publish = |topic: &str, payload: &str, retain: bool| {
-        let mut p = Publish::new(topic, QoS::AtLeastOnce, payload.to_string(), None);
-        p.retain = retain;
-        Request::Publish(p)
-    };
-    let mut requests: VecDeque<Request> = [
-        publish("A", "1", true),
-        publish("E", "removed", false),
-        publish("A", "2", true),
-        Request::Subscribe(Subscribe::new(Filter::new("S", QoS::AtLeastOnce), None)),
-        publish("B", "1", true),
-        publish("E", "removed", false),
-    ]
-    .into_iter()
-    .collect();
-    coalesce_retained(&mut requests);
-    let kept: Vec<String> = requests
-        .iter()
-        .map(|r| match r {
-            Request::Publish(p) => format!(
-                "{}={}{}",
-                String::from_utf8_lossy(&p.topic),
-                String::from_utf8_lossy(&p.payload),
-                if p.retain { "" } else { " (event)" }
-            ),
-            Request::Subscribe(s) => format!("subscribe {}", s.filters[0].path),
-            other => format!("{other:?}"),
+/// rumqttc 0.25's clean-up after a failed poll hands back the publishes in flight in packet-id
+/// order, not in the order they were sent: once the ids have wrapped, a newer publish of a topic
+/// comes back ahead of an older one. A pump that sent them again on the next connection, keeping
+/// the last per topic, sent the OLDER value last, and the broker kept it as the topic's retained
+/// state — a cleared or moved catalog entry restored for good (Store no-hang 3b re-review, D1).
+/// The pump sends nothing again: its owner republishes its own state on every CONNACK.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_newer_retained_value_in_flight_at_a_drop_is_never_overwritten_by_an_older_one() {
+    const T: &str = "NoHang/wrap/T";
+    let broker = FakeBroker::start_with_receive_max(4).await;
+    let relay = Relay::start(broker.address()).await;
+    let mut options = MqttOptions::new("wrap", "127.0.0.1", relay.port);
+    options.set_keep_alive(Duration::from_secs(5));
+    let (client, events) = AsyncClient::new(options, 10);
+    let (_pump, mut incoming) = Pump::start(events, OnError::Retry);
+    assert!(
+        next_connected(&mut incoming, Duration::from_secs(10)).await.is_some(),
+        "the pump never connected"
+    );
+
+    // Packet ids 1 to 3, acknowledged: the next two publishes take 4 and then, wrapped, 1.
+    for i in 0..3 {
+        client
+            .try_publish(format!("NoHang/wrap/fill{i}"), QoS::AtLeastOnce, false, "x")
+            .expect("queue a filler");
+    }
+    let arrived = broker
+        .wait_until(Duration::from_secs(5), |b| b.received().len() == 3)
+        .await;
+    assert!(arrived, "the fillers never arrived");
+    // The client reads their acks.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    broker.hold_acks();
+    client
+        .try_publish(T, QoS::AtLeastOnce, true, "v1-older")
+        .expect("queue v1");
+    client
+        .try_publish(T, QoS::AtLeastOnce, true, "v2-newer")
+        .expect("queue v2");
+    let in_flight = broker
+        .wait_until(Duration::from_secs(5), |b| {
+            b.received_on(T).len() == 2 && b.held_acks() == 2
         })
-        .collect();
-    assert_eq!(
-        kept,
-        [
-            "E=removed (event)",
-            "A=2",
-            "subscribe S",
-            "B=1",
-            "E=removed (event)"
-        ]
+        .await;
+    assert!(
+        in_flight,
+        "the two values were not both in flight with their acks held, so this test proves nothing"
+    );
+
+    relay.cut();
+    let dropped = match next_connected(&mut incoming, Duration::from_secs(10)).await {
+        Some(PumpEvent::Connected { dropped }) => dropped,
+        _ => panic!("the pump never reconnected"),
+    };
+    broker.release_acks();
+    // Whatever a pump sends again goes out at once on the new connection.
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let last = broker
+        .received_on(T)
+        .last()
+        .map(|m| String::from_utf8_lossy(&m.payload).into_owned());
+    assert!(
+        last.as_deref() == Some("v2-newer"),
+        "after the reconnect the broker's last value on the topic was {last:?}: an older value was sent after the \
+         newer one"
+    );
+    assert!(
+        dropped.iter().any(|t| t == T),
+        "the reconnect did not name the topic whose values the drop lost, so its owner cannot republish it: \
+         {dropped:?}"
+    );
+}
+
+/// A subscription the connection had not delivered when it dropped is not the pump's to send
+/// again: its owner subscribes afresh on every CONNACK, since a clean start keeps none. A pump
+/// that kept it sent it again — and kept it again across every connection a flapping broker
+/// accepted and dropped before it went out, so the replay grew by every SUBSCRIBE (re-review D2).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subscription_queued_at_a_drop_is_not_sent_again_by_the_pump() {
+    const FILTER: &str = "NoHang/queued/#";
+    let broker = FakeBroker::start_with_receive_max(2).await;
+    let relay = Relay::start(broker.address()).await;
+    let mut options = MqttOptions::new("queued", "127.0.0.1", relay.port);
+    options.set_keep_alive(Duration::from_secs(5));
+    let (client, events) = AsyncClient::new(options, 10);
+    let (_pump, mut incoming) = Pump::start(events, OnError::Retry);
+    assert!(
+        next_connected(&mut incoming, Duration::from_secs(10)).await.is_some(),
+        "the pump never connected"
+    );
+
+    // Two publishes fill the in-flight window, their acks held: the subscription waits behind them.
+    broker.hold_acks();
+    for topic in ["NoHang/queued/a", "NoHang/queued/b"] {
+        client
+            .try_publish(topic, QoS::AtLeastOnce, false, "x")
+            .expect("queue a publish");
+    }
+    let held = broker
+        .wait_until(Duration::from_secs(5), |b| b.held_acks() == 2)
+        .await;
+    assert!(held, "the broker is not holding two acks");
+    client
+        .try_subscribe(FILTER, QoS::AtLeastOnce)
+        .expect("queue the subscription");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !broker.subscriptions().iter().any(|f| f == FILTER),
+        "the subscription went out past the full window, so this test proves nothing"
+    );
+
+    relay.cut();
+    let reconnected = next_connected(&mut incoming, Duration::from_secs(10)).await;
+    assert!(reconnected.is_some(), "the pump never reconnected");
+    broker.release_acks();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        !broker.subscriptions().iter().any(|f| f == FILTER),
+        "the pump sent again a subscription its last connection had not delivered — its owner subscribes afresh on \
+         every CONNACK: {:?}",
+        broker.subscriptions()
     );
 }
 
@@ -400,9 +432,10 @@ async fn wait_for_records(
 /// A broker outage as the proxy's pump sees it (Store logging policy: an external outage is an
 /// INFO when it starts, one WARN per episode past a threshold, and an INFO with its duration on
 /// recovery; no per-attempt chatter at INFO). A few seconds' outage is no WARN at all, however
-/// many attempts fail; only its first failed attempt is an INFO, the rest DEBUG; the recovery says
-/// how long it lasted and how many attempts it took. Current-thread runtime: the pump's task logs
-/// on this thread, into the capture.
+/// many attempts fail; only its first failed attempt is an INFO (`connection_lost`), the rest
+/// DEBUG; the recovery, once the new connection proves alive (the broker's first PINGRESP on it),
+/// says how long the outage lasted and how many attempts it took. Current-thread runtime: the
+/// pump's task logs on this thread, into the capture.
 #[tokio::test]
 async fn a_short_broker_outage_is_info_and_its_recovery_says_how_long() {
     let (log, _capture) = crate::test_log::capture();
@@ -410,27 +443,30 @@ async fn a_short_broker_outage_is_info_and_its_recovery_says_how_long() {
     let relay = Relay::start(broker.address()).await;
     let port = relay.port;
     let mut options = MqttOptions::new("outage", "127.0.0.1", port);
+    // rumqttc's shortest (v5): the recovery's proof of life comes 5 s after the reconnect.
     options.set_keep_alive(Duration::from_secs(5));
     let (_client, events) = AsyncClient::new(options, 10);
     let (_pump, mut incoming) = Pump::start(events, OnError::Retry);
     let connected = timeout(Duration::from_secs(10), incoming.recv()).await;
     assert!(
-        matches!(connected, Ok(Some(PumpEvent::Connected))),
+        matches!(connected, Ok(Some(PumpEvent::Connected { .. }))),
         "the pump never connected"
     );
 
     // The broker goes away: the connection drops, and every reconnect is refused.
     drop(relay);
     let failed = |r: &crate::test_log::Record| {
-        matches!(r.kind(), Some("mqtt_connection_error" | "external_failure"))
+        matches!(r.kind(), Some("connection_lost" | "external_failure"))
     };
     wait_for_records(&log, 3, Duration::from_secs(10), failed).await;
     let _relay = Relay::start_on(port, broker.address()).await;
     let reconnected = timeout(Duration::from_secs(10), incoming.recv()).await;
     assert!(
-        matches!(reconnected, Ok(Some(PumpEvent::Connected))),
+        matches!(reconnected, Ok(Some(PumpEvent::Connected { .. }))),
         "the pump never reconnected"
     );
+    let is_recovery = |r: &crate::test_log::Record| r.kind() == Some("external_recovered");
+    wait_for_records(&log, 1, Duration::from_secs(10), is_recovery).await;
 
     let records = log.records();
     let attempts = records.iter().filter(|r| failed(r)).count();
@@ -469,8 +505,9 @@ async fn a_short_broker_outage_is_info_and_its_recovery_says_how_long() {
 
 /// Outages long enough to warn about, on the outage's own clock: each is one INFO at its first
 /// failed attempt, ONE WARN at its first failed attempt past `OUTAGE_WARN_AFTER`, and every other
-/// attempt DEBUG, however many follow; its recovery is an INFO with how long it lasted and how many
-/// attempts it took; and the next outage is judged afresh.
+/// attempt DEBUG, however many follow; its recovery, once a connection proves alive, is an INFO
+/// with how long it lasted (to that connection's CONNACK) and how many attempts it took; and the
+/// next outage is judged afresh.
 #[test]
 fn an_outage_warns_once_past_its_threshold_and_recovers_with_its_duration() {
     let (log, _capture) = crate::test_log::capture();
@@ -483,10 +520,12 @@ fn an_outage_warns_once_past_its_threshold_and_recovers_with_its_duration() {
         outage.failed(&error, at(s));
     }
     outage.connected(at(121));
+    outage.alive();
     for s in 200..=240 {
         outage.failed(&error, at(s));
     }
     outage.connected(at(241));
+    outage.alive();
 
     let warns = log.at(tracing::Level::WARN);
     let warned_at: Vec<_> = warns
@@ -521,7 +560,7 @@ fn an_outage_warns_once_past_its_threshold_and_recovers_with_its_duration() {
         ["121000 ms, 121 attempts", "41000 ms, 41 attempts"],
         "the recoveries' durations and attempt counts"
     );
-    let attempts = log.of_kind("mqtt_connection_error");
+    let attempts = log.of_kind("connection_lost");
     let at_info: Vec<_> = attempts
         .iter()
         .filter(|r| r.level == tracing::Level::INFO)
@@ -537,6 +576,66 @@ fn an_outage_warns_once_past_its_threshold_and_recovers_with_its_duration() {
          one INFO per outage, its first, and the other 158 at DEBUG (two are the WARNs) were expected",
         at_info.len(),
         &at_info[..at_info.len().min(5)]
+    );
+}
+
+/// A broker that accepts every connection and drops it at once — a client id taken over by
+/// another client, a broker restarting in a loop — is ONE outage, however many CONNACKs it sends:
+/// a CONNACK is not proof the broker is back (re-review D3, fleet class F2). One INFO when it
+/// starts, every later attempt DEBUG, one WARN past the threshold, and no recovery while no
+/// connection lives. Counting each CONNACK as a recovery logged an INFO pair per cycle, and the
+/// outage never reached its WARN.
+#[test]
+fn a_broker_that_accepts_and_drops_each_connection_is_one_outage() {
+    let (log, _capture) = crate::test_log::capture();
+    let mut outage = Outage::default();
+    let start = std::time::Instant::now();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let error = "MQTT connection closed by the broker";
+    // A minute of it: a CONNACK 200 ms after each attempt, then the drop.
+    for s in 0..60 {
+        outage.failed(&error, at(s * 1000));
+        outage.connected(at(s * 1000 + 200));
+    }
+
+    let recovered = log.of_kind("external_recovered").len();
+    let warns = log.at(tracing::Level::WARN);
+    let infos = log.at(tracing::Level::INFO);
+    assert!(
+        recovered == 0 && warns.len() == 1 && infos.len() == 1,
+        "a broker that accepted and dropped 60 connections in a minute logged {recovered} recoveries, {} WARN(s) and \
+         {} INFO(s) — one outage was expected: one INFO, one WARN, no recovery; the first records: {:?}",
+        warns.len(),
+        infos.len(),
+        &log.records()[..log.records().len().min(4)]
+    );
+    let (info, warn) = (&infos[0], &warns[0]);
+    assert!(
+        info.kind() == Some("connection_lost")
+            && warn.kind() == Some("external_failure")
+            && warn.field("attempts") == Some("31")
+            && warn.field("down_for_ms") == Some("30000"),
+        "the outage's INFO and WARN: {info:?}, {warn:?} — `connection_lost`, then `external_failure` with its \
+         attempts and duration, were expected"
+    );
+
+    // Then a connection lives: the broker answers its keep-alive.
+    outage.alive();
+    let recovered: Vec<_> = log
+        .of_kind("external_recovered")
+        .iter()
+        .map(|r| {
+            format!(
+                "{} ms, {} attempts",
+                r.field("down_for_ms").unwrap_or("?"),
+                r.field("attempts").unwrap_or("?")
+            )
+        })
+        .collect();
+    assert_eq!(
+        recovered,
+        ["59200 ms, 60 attempts"],
+        "the outage's end, once a connection proved alive"
     );
 }
 

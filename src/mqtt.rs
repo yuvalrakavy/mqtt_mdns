@@ -6,7 +6,7 @@ use rumqttc::v5::mqttbytes::v5::{LastWill, Packet, Publish};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Request};
 use rumqttc::Outgoing;
-use std::collections::VecDeque;
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -35,8 +35,11 @@ const CLEANUP_BOUND: Duration = Duration::from_secs(30);
 
 /// What the pump hands its connection's owner.
 pub enum PumpEvent {
-    /// The broker accepted a connection (the first, or a reconnection).
-    Connected,
+    /// The broker accepted a connection (the first, or a reconnection). `dropped` names the
+    /// retained topics whose publishes the connections since the last one lost — in flight, or
+    /// still queued, when a connection dropped — which nothing sends again: the owner republishes
+    /// its own state for them (see [`Pump`]).
+    Connected { dropped: Vec<String> },
     Publish(Publish),
     /// The broker closed the connection on this client's DISCONNECT: it has
     /// taken every request queued before it. The pump has stopped.
@@ -141,22 +144,30 @@ impl Backlog {
 const OUTAGE_WARN_AFTER: Duration = Duration::from_secs(30);
 
 /// The broker's reachability across reconnects. The proxy's pump keeps one for its whole life, so
-/// an outage is judged whole, however many attempts it takes (Store logging policy): an INFO at
-/// its first failed attempt, the later ones DEBUG and counted (no per-attempt chatter at INFO),
-/// ONE WARN once the outage passes `OUTAGE_WARN_AFTER`, and an INFO with its duration and attempt
-/// count on recovery. A broker that accepts each connection and drops it at once ends the outage
-/// at every CONNACK, so it is never the WARN: each drop starts a new outage (an INFO) and each
-/// CONNACK ends it (an INFO).
+/// an outage is judged whole, however many attempts it takes (Store logging policy, fleet class
+/// F2): an INFO `connection_lost` at its first failed attempt, the later ones DEBUG and counted
+/// (no per-attempt chatter at INFO), ONE WARN `external_failure` once the outage passes
+/// `OUTAGE_WARN_AFTER`, with `attempts` and `down_for_ms`, and an INFO `external_recovered` with
+/// both on recovery.
+///
+/// The outage ends on proof of life, not at a CONNACK: the broker's first PINGRESP on a
+/// connection, which has then lived a keep-alive interval with the broker answering on it. A
+/// broker that accepts each connection and drops it — a client id another client keeps taking
+/// over, a broker restarting in a loop — is one outage, its CONNACKs attempts like the rest, and
+/// it reaches the WARN. `down_for_ms` runs to the CONNACK of the connection that proved alive.
 #[derive(Default)]
 struct Outage {
     /// When the outage's first attempt failed; `None` while the broker is reachable.
     since: Option<std::time::Instant>,
     attempts: u32,
     warned: bool,
+    /// The CONNACK of the connection on trial during an outage, until it proves alive or drops.
+    connected_at: Option<std::time::Instant>,
 }
 
 impl Outage {
     fn failed(&mut self, error: &dyn std::fmt::Display, now: std::time::Instant) {
+        self.connected_at = None;
         let since = *self.since.get_or_insert(now);
         self.attempts += 1;
         let down_for = now.duration_since(since);
@@ -172,15 +183,14 @@ impl Outage {
             );
         } else if self.attempts == 1 {
             info!(
-                kind = "mqtt_connection_error",
+                kind = "connection_lost",
                 attempt = self.attempts,
-                down_for_ms,
                 error = %error,
-                "MQTT connection failed; retrying"
+                "MQTT broker connection lost; retrying"
             );
         } else {
             debug!(
-                kind = "mqtt_connection_error",
+                kind = "connection_lost",
                 attempt = self.attempts,
                 down_for_ms,
                 error = %error,
@@ -189,16 +199,24 @@ impl Outage {
         }
     }
 
+    /// A CONNACK: during an outage, the connection is on trial until it proves alive.
     fn connected(&mut self, now: std::time::Instant) {
-        if let Some(since) = self.since {
+        if self.since.is_some() {
+            self.connected_at = Some(now);
+        }
+    }
+
+    /// The broker answered a keep-alive on the connection: the outage, if one stands, is over.
+    fn alive(&mut self) {
+        if let (Some(since), Some(back)) = (self.since, self.connected_at) {
             info!(
                 kind = "external_recovered",
-                down_for_ms = now.duration_since(since).as_millis() as u64,
+                down_for_ms = back.duration_since(since).as_millis() as u64,
                 attempts = self.attempts,
                 "MQTT broker reachable again"
             );
+            *self = Outage::default();
         }
-        *self = Outage::default();
     }
 }
 
@@ -206,8 +224,17 @@ impl Outage {
 /// rumqttc's request channel drains only while the event loop is polled, so the
 /// task that polls waits on nothing else — no publish, no subscribe, no bounded
 /// send — and forwards what arrives on an unbounded queue. Dropping it stops the
-/// task. One that reconnects ([`OnError::Retry`]) hands each new connection what
-/// the last one had not delivered, which rumqttc would drop.
+/// task.
+///
+/// A connection that drops loses what it had not delivered: rumqttc's clean-up
+/// moves the publishes in flight and every request still in its channel to
+/// `pending`, and the next connection, a clean start with no session to resume,
+/// clears it. A pump that reconnects ([`OnError::Retry`]) sends none of it again —
+/// rumqttc hands the in-flight publishes back in packet-id order, not in the order
+/// they were sent, so once the ids wrap a resent older value lands after the newer
+/// one (Store no-hang 3b re-review, D1), and subscriptions are made afresh on every
+/// CONNACK by the owner anyway (D2). It names the lost retained topics in the next
+/// [`PumpEvent::Connected`], and the owner republishes its own state for them.
 pub struct Pump {
     task: tokio::task::JoinHandle<()>,
 }
@@ -260,18 +287,21 @@ impl Pump {
             // connection's end is then the broker's answer, not a failure.
             let mut disconnecting = false;
             let mut outage = Outage::default();
-            // What the last connection had not delivered when it dropped, for the next one (see
-            // the error arm).
-            let mut replay: VecDeque<Request> = VecDeque::new();
+            // The retained topics whose publishes the connections since the last CONNACK lost
+            // (see the error arm).
+            let mut dropped: BTreeSet<String> = BTreeSet::new();
             loop {
                 // WAIT: mqtt-poll
                 let event = match events.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         outage.connected(std::time::Instant::now());
-                        // Ahead of anything rumqttc kept itself (nothing, on a clean start).
-                        replay.append(&mut events.pending);
-                        events.pending = std::mem::take(&mut replay);
-                        PumpEvent::Connected
+                        PumpEvent::Connected {
+                            dropped: std::mem::take(&mut dropped).into_iter().collect(),
+                        }
+                    }
+                    Ok(Event::Incoming(Packet::PingResp(_))) => {
+                        outage.alive();
+                        continue;
                     }
                     Ok(Event::Incoming(Packet::Publish(publish))) => {
                         pushed.pushed();
@@ -304,18 +334,18 @@ impl Pump {
                                 events.pending.insert(at, Request::Publish(publish));
                             }
                             // That clean-up has also drained the request channel into `pending`,
-                            // and the next connection clears `pending` (a clean start has no
-                            // session to resume): everything not yet delivered would be dropped,
-                            // catalog entries and clears included. Keep it for the next
-                            // connection, with fresh packet ids — the new session knows none of
-                            // the old ones.
-                            for mut request in events.pending.drain(..) {
-                                if let Request::Publish(publish) = &mut request {
-                                    publish.pkid = 0;
+                            // which the next connection clears (a clean start). Nothing of it is
+                            // sent again from here (see `Pump`): the owner is told which retained
+                            // topics it held, and republishes its own state for them.
+                            for request in &events.pending {
+                                if let Request::Publish(publish) = request {
+                                    if publish.retain {
+                                        dropped.insert(
+                                            String::from_utf8_lossy(&publish.topic).into_owned(),
+                                        );
+                                    }
                                 }
-                                replay.push_back(request);
                             }
-                            coalesce_retained(&mut replay);
                             outage.failed(&e, std::time::Instant::now());
                             tokio::time::sleep(RETRY).await;
                             continue;
@@ -332,23 +362,6 @@ impl Pump {
     }
 }
 
-/// Keep only the last retained publish per topic — a retained topic's state is its last value —
-/// so what a pump keeps for the next connection is bounded by the proxy's state, not by how many
-/// connections a flapping broker accepts and drops (each reconnect queues an `Active` of its own).
-fn coalesce_retained(requests: &mut VecDeque<Request>) {
-    let mut seen = std::collections::HashSet::new();
-    let mut kept = VecDeque::with_capacity(requests.len());
-    while let Some(request) = requests.pop_back() {
-        if let Request::Publish(publish) = &request {
-            if publish.retain && !seen.insert(publish.topic.clone()) {
-                continue;
-            }
-        }
-        kept.push_front(request);
-    }
-    *requests = kept;
-}
-
 /// Queue this client's DISCONNECT and wait until the broker closes the
 /// connection on it — it has then taken every request queued before it.
 /// `false` when the connection ended otherwise. Unbounded by itself (the network
@@ -363,7 +376,7 @@ pub async fn disconnect_flushed(client: &AsyncClient, incoming: &mut Incoming) -
         match incoming.recv().await {
             Some(PumpEvent::Disconnected) => return true,
             Some(PumpEvent::Ended(_)) | None => return false,
-            Some(PumpEvent::Connected | PumpEvent::Publish(_)) => {}
+            Some(PumpEvent::Connected { .. } | PumpEvent::Publish(_)) => {}
         }
     }
 }

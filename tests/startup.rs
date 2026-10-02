@@ -47,6 +47,15 @@ impl Drop for Bounded {
 }
 
 impl Bounded {
+    /// Its process id, while it is still running.
+    fn running_pid(&mut self) -> Option<u32> {
+        let child = self.child.as_mut().expect("the child");
+        match child.try_wait().expect("poll the child") {
+            None => Some(child.id()),
+            Some(_) => None,
+        }
+    }
+
     /// Its output, once it exits; `None` if it is still running after `within` (it is then killed).
     fn output_within(mut self, within: Duration) -> Option<Output> {
         let deadline = Instant::now() + within;
@@ -122,5 +131,94 @@ fn a_log_destination_that_cannot_start_does_not_stop_the_proxy() {
         summary.is_some_and(|s| s.contains("gelf(") && s.contains("file(SKIPPED")),
         "the file destination failing stopped the others: the proxy runs with no log at all \
          (summary {summary:?}): {stderr}"
+    );
+}
+
+/// The UTC date `days` from today as `YYYY-MM-DD`: the date in the file log's name (tracing's
+/// daily rolling appender names `mdns.<UTC date>.log`).
+fn utc_date(days: i64) -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the clock is past 1970")
+        .as_secs() as i64;
+    // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+    let z = secs.div_euclid(86_400) + days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn mkfifo(path: &Path) {
+    let made = Command::new("mkfifo")
+        .arg(path)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo {} failed", path.display());
+}
+
+/// A stop while the startup is stuck in the filesystem (fleet classes F1 and F3). The file log is
+/// a FIFO with no reader, so opening it — part of starting the logging, which comes first — never
+/// returns, as on a stalled mount. SIGTERM must still end the proxy, by its own stop path, within
+/// its bound. Two things make that so: the stop signals are handled from the first thing `main`
+/// does, before the logging configuration is read (unhandled, SIGTERM simply killed the process);
+/// and the runtime's end is bounded (`shutdown_timeout`), since the thread stuck in the open never
+/// returns, and dropping a runtime waits for every such thread. The proxy is given an interface
+/// that does not exist, so whatever happens it never reaches mDNS; it never reaches MQTT either.
+#[test]
+fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its_bound() {
+    let scratch = Scratch::new("stalled-log-file");
+    let cwd = scratch.path.join("cwd");
+    let logs = cwd.join("logs");
+    std::fs::create_dir_all(&logs).expect("create the log directory");
+    // Today's file and tomorrow's, in case the date turns while the proxy starts.
+    for days in [0, 1] {
+        mkfifo(&logs.join(format!("mdns.{}.log", utc_date(days))));
+    }
+    let gelf = UdpSocket::bind("127.0.0.1:0").expect("bind a local GELF sink");
+    let config = scratch.path.join("logging.toml");
+    let toml = format!(
+        "[logging]\ndestination = \"+g\"\n\n[logging.gelf]\naddress = \"{}\"\n",
+        gelf.local_addr().expect("the GELF sink's address")
+    );
+    std::fs::write(&config, toml).expect("write the logging configuration");
+
+    let mut proxy = proxy(
+        &["127.0.0.1:1", "--interface", "nohang-no-such-interface"],
+        &cwd,
+        &config,
+    );
+    std::thread::sleep(Duration::from_secs(1));
+    let pid = proxy.running_pid().unwrap_or_else(|| {
+        panic!(
+            "the proxy ended before its stop signal: its startup never stuck on the log file, so this test proves \
+             nothing"
+        )
+    });
+    let sent = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(sent.success(), "kill could not signal the proxy");
+
+    let output = proxy
+        .output_within(Duration::from_secs(10))
+        .expect("the proxy was still running 10 s after SIGTERM — a startup stuck in the filesystem held its stop");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stdout.lines().any(|l| l.starts_with("Logging: ")),
+        "the logging started, so the startup never stuck on the log file and this test proves nothing: {stdout}"
+    );
+    assert!(
+        output.status.code() == Some(0) && stdout.contains("Stop requested (SIGTERM)"),
+        "the proxy did not end by its own stop path ({}) — killed by the signal, its stop handlers were not \
+         registered before its logging started: {stdout}{stderr}",
+        output.status
     );
 }

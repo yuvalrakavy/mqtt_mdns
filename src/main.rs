@@ -7,19 +7,59 @@ mod payload;
 mod service;
 #[cfg(test)]
 mod test_log;
+#[cfg(test)]
+mod test_relay;
 mod topics;
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use rumqttc::v5::AsyncClient;
 use rustop::opts;
-use tokio::signal::unix::{signal, SignalKind};
+use tokio::signal::unix::{signal, Signal, SignalKind};
 use tracing::{info, warn};
 use tracing_init::types::OnDestinationError;
+use tracing_init::TracingGuard;
 
-/// Every exit returns through here, never `process::exit`, so the log guard is always dropped.
-#[tokio::main]
-async fn main() -> ExitCode {
+/// How long the runtime's end waits for its threads. A thread still in a synchronous call past it
+/// — a name lookup, a stalled filesystem — is left behind, and the process exits without it.
+const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
+
+/// What the command line asks for.
+struct Options {
+    mqtt: String,
+    realm: String,
+    proxy_id: Option<String>,
+    interface: Option<String>,
+    cleanup: Option<String>,
+}
+
+/// Every exit after the arguments returns through here, never `process::exit`, so the runtime's
+/// end is bounded and the log guard is always dropped.
+fn main() -> ExitCode {
+    // The runtime is built here rather than by `#[tokio::main]`, whose end drops it: dropping a
+    // runtime waits, without limit, for every thread still in a synchronous call — a broker host
+    // name being resolved (tokio resolves on a blocking thread, which rumqttc's connect timeout
+    // abandons but cannot end), a log file on a stalled mount — and so would defeat every bound
+    // the shutdown keeps. `main` ends it with `shutdown_timeout` (fleet class F1).
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            eprintln!("Cannot start the async runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // The stop signals come first (fleet class F3), before any configuration is read or anything
+    // is started: from here on SIGINT and SIGTERM take the proxy's own stop path. Tokio's signal
+    // driver needs the runtime, hence the runtime before them.
+    let (mut stop, unavailable) = {
+        let _runtime = runtime.enter();
+        StopSignals::register()
+    };
+
     let (args, _) = opts! {
         synopsis "MQTT mDNS proxy fabric — cross-subnet mDNS browse/publish over MQTT";
         param mqtt:String, desc: "MQTT broker address host[:port]";
@@ -28,56 +68,155 @@ async fn main() -> ExitCode {
         opt interface:Option<String>, desc: "Network interface to serve mDNS on (required on multi-NIC hosts)";
         opt cleanup:Option<String>, desc: "Maintenance: clear a retired proxy id's retained entries, then exit";
     }.parse_or_exit();
+    let options = Options {
+        mqtt: args.mqtt,
+        realm: args.realm,
+        proxy_id: args.proxy_id,
+        interface: args.interface,
+        cleanup: args.cleanup,
+    };
 
-    // Logging never stops the proxy: a destination that cannot start (an unwritable `logs/`, an
-    // unresolvable GELF host) is skipped whatever a `logging.toml` says, and an init error leaves
-    // the proxy running without a log. Keep the guard for all of main: dropping it shuts down
-    // tracing-init's OpenTelemetry providers (guard.rs), flushing what they hold, so spans and
-    // OTLP logs would stop right after startup.
-    let logging = tracing_init::TracingInit::builder("mqtt_mdns")
+    // WAIT: proxy-run
+    let (code, logging) = runtime.block_on(proxy(options, &mut stop, unavailable));
+    end_runtime(runtime);
+    // Last: dropping the guard shuts down tracing-init's OpenTelemetry providers (guard.rs),
+    // flushing what they hold within 1 s each — what the runtime's end logged included.
+    drop(logging);
+    code
+}
+
+/// End the runtime within [`RUNTIME_SHUTDOWN`]: its tasks are dropped, and a thread still in a
+/// synchronous call is left behind (the process's exit ends it), with one WARN.
+fn end_runtime(runtime: tokio::runtime::Runtime) {
+    let started = std::time::Instant::now();
+    // WAIT: runtime-shutdown
+    runtime.shutdown_timeout(RUNTIME_SHUTDOWN);
+    if started.elapsed() >= RUNTIME_SHUTDOWN {
+        warn!(
+            kind = "shutdown_timeout",
+            bound_ms = RUNTIME_SHUTDOWN.as_millis() as u64,
+            "threads still in a synchronous call at exit (a name lookup, a stalled filesystem); exiting without them"
+        );
+    }
+}
+
+/// Everything after the stop signals: the logging, then the proxy (or `--cleanup`), each phase
+/// preempted by a stop. Returns the exit code, and the log guard for `main` to drop last.
+async fn proxy(
+    options: Options,
+    stop: &mut StopSignals,
+    unavailable: Vec<(&'static str, std::io::Error)>,
+) -> (ExitCode, Option<TracingGuard>) {
+    // Starting the logging reads its configuration and opens its file: the filesystem, which can
+    // stall (a hung mount). It runs on a blocking thread, so that a stop preempts it; a thread
+    // stuck there is left to the runtime's bounded end.
+    // WAIT: logging-start
+    let started = tokio::select! {
+        started = tokio::task::spawn_blocking(start_logging) => started,
+        signal = stop.requested() => {
+            println!("Stop requested ({signal}) while the logging was starting");
+            return (ExitCode::SUCCESS, None);
+        }
+    };
+    let logging = match started {
+        Ok(Ok(guard)) => {
+            println!("Logging: {guard}");
+            Some(guard)
+        }
+        Ok(Err(e)) => {
+            eprintln!("Logging did not start, running without it: {e}");
+            None
+        }
+        Err(e) => {
+            eprintln!("Logging did not start, running without it: {e}");
+            None
+        }
+    };
+    for (signal, error) in unavailable {
+        warn!(
+            kind = "signal_handler_unavailable",
+            signal,
+            error = %error,
+            "cannot handle a stop signal; it will end the proxy without its shutdown"
+        );
+    }
+    println!("{}", get_version());
+    let code = run(options, stop).await;
+    (code, logging)
+}
+
+/// Logging never stops the proxy: a destination that cannot start (an unwritable `logs/`, an
+/// unresolvable GELF host) is skipped whatever a `logging.toml` says, and an init error leaves the
+/// proxy running without a log. The guard lives for the rest of the process: dropping it shuts
+/// down tracing-init's OpenTelemetry providers (guard.rs), so spans and OTLP logs would stop.
+fn start_logging() -> Result<TracingGuard, String> {
+    tracing_init::TracingInit::builder("mqtt_mdns")
         .log_to_file(true)
         .log_to_gelf_server(true)
         .file_prefix("mdns")
         .file_path("logs")
         .on_destination_error(OnDestinationError::Skip)
-        .init();
-    match &logging {
-        Ok(logging) => println!("Logging: {logging}"),
-        Err(e) => eprintln!("Logging did not start, running without it: {e}"),
-    }
-    println!("{}", get_version());
+        .init()
+        .map_err(|e| e.to_string())
+}
 
-    if let Err(reason) = topics::validate_realm(&args.realm) {
+/// The proxy, or `--cleanup`. A stop during the startup ends it at once; once the service runs, a
+/// stop starts its bounded shutdown.
+async fn run(options: Options, stop: &mut StopSignals) -> ExitCode {
+    if let Err(reason) = topics::validate_realm(&options.realm) {
         eprintln!("Invalid realm name: {reason}");
         return ExitCode::from(2);
     }
 
-    if let Some(old_id) = &args.cleanup {
-        match mqtt::cleanup(&args.mqtt, &args.realm, old_id).await {
+    if let Some(old_id) = &options.cleanup {
+        // WAIT: startup-stop
+        let cleaned = tokio::select! {
+            cleaned = mqtt::cleanup(&options.mqtt, &options.realm, old_id) => cleaned,
+            signal = stop.requested() => {
+                info!(signal, "stop requested; cleanup interrupted");
+                eprintln!("Cleanup interrupted ({signal})");
+                return ExitCode::FAILURE;
+            }
+        };
+        return match cleaned {
             Ok(count) => {
-                println!("Cleared {count} retained entries of proxy id {old_id:?} in realm {:?}", args.realm);
-                return ExitCode::SUCCESS;
+                println!(
+                    "Cleared {count} retained entries of proxy id {old_id:?} in realm {:?}",
+                    options.realm
+                );
+                ExitCode::SUCCESS
             }
             Err(e) => {
                 eprintln!("Cleanup failed: {e}");
-                return ExitCode::FAILURE;
+                ExitCode::FAILURE
             }
-        }
+        };
     }
 
-    let iface = match identity::resolve_interface(args.interface.as_deref()) {
+    let iface = match identity::resolve_interface(options.interface.as_deref()) {
         Ok(iface) => iface,
         Err(reason) => {
             eprintln!("Interface selection failed: {reason}");
             return ExitCode::from(2);
         }
     };
-    let proxy_id = args.proxy_id.clone().unwrap_or_else(|| identity::default_proxy_id(&iface));
-    info!(kind = "proxy_starting", realm = %args.realm, proxy = %proxy_id,
+    let proxy_id = options
+        .proxy_id
+        .clone()
+        .unwrap_or_else(|| identity::default_proxy_id(&iface));
+    info!(kind = "proxy_starting", realm = %options.realm, proxy = %proxy_id,
           interface = %iface.name, "starting");
-    println!("Realm {:?}, proxy id {:?}, serving interface {}", args.realm, proxy_id, iface.name);
+    println!("Realm {:?}, proxy id {:?}, serving interface {}", options.realm, proxy_id, iface.name);
 
-    if let Err(e) = mqtt::guard_duplicate_id(&args.mqtt, &args.realm, &proxy_id).await {
+    // WAIT: startup-stop
+    let guarded = tokio::select! {
+        guarded = mqtt::guard_duplicate_id(&options.mqtt, &options.realm, &proxy_id) => guarded,
+        signal = stop.requested() => {
+            info!(signal, "stop requested before the proxy started");
+            return ExitCode::SUCCESS;
+        }
+    };
+    if let Err(e) = guarded {
         tracing::error!(kind = "proxy_id_claimed", proxy = %proxy_id, "refusing to start: {e}");
         eprintln!("{e}");
         return ExitCode::FAILURE;
@@ -94,18 +233,22 @@ async fn main() -> ExitCode {
     };
     info!(kind = "mdns_ready", proxy = %proxy_id, "mDNS daemons ready");
 
-    let options = mqtt::proxy_options(&args.mqtt, &args.realm, &proxy_id);
+    let mqtt_options = mqtt::proxy_options(&options.mqtt, &options.realm, &proxy_id);
     // The service's pump polls the event loop in a task of its own, so a full
     // request channel is back-pressure on the service, never a cycle.
-    let (client, eventloop) = AsyncClient::new(options, mqtt::REQUEST_CHANNEL);
+    let (client, eventloop) = AsyncClient::new(mqtt_options, mqtt::REQUEST_CHANNEL);
     let service = service::Service::new(
-        service::Config { realm: args.realm.clone(), proxy: proxy_id },
+        service::Config { realm: options.realm.clone(), proxy: proxy_id },
         mdns,
         client,
     );
 
-    // WAIT: service-run, shutdown-signal
-    match service.run(eventloop, shutdown_signal()).await {
+    let stopped = async {
+        let signal = stop.requested().await;
+        info!(signal, "stop requested");
+    };
+    // WAIT: service-run
+    match service.run(eventloop, stopped).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(kind = "service_failed", error = %e, "service stopped on an error");
@@ -115,33 +258,47 @@ async fn main() -> ExitCode {
     }
 }
 
-/// SIGINT (Ctrl-C) or SIGTERM, how systemd and launchd stop a service: either one starts the
-/// service's bounded shutdown (`Active=false`, the DISCONNECT), after which main returns.
-async fn shutdown_signal() {
-    let mut sigterm = match signal(SignalKind::terminate()) {
-        Ok(sigterm) => Some(sigterm),
-        Err(e) => {
-            warn!(
-                kind = "signal_handler_unavailable",
-                signal = "SIGTERM",
-                error = %e,
-                "cannot handle SIGTERM; it will end the proxy without its shutdown"
-            );
-            None
+/// SIGINT (Ctrl-C) and SIGTERM — how systemd and launchd stop a service — registered together, as
+/// the first thing `main` does (fleet class F3): from then on either one takes the proxy's own
+/// stop path — at once during the startup, through the service's bounded shutdown
+/// (`Active=false`, the DISCONNECT) once it runs — instead of ending the process on the spot. A
+/// signal whose handler cannot be installed keeps its default, and is reported once the logging
+/// runs (`signal_handler_unavailable`).
+struct StopSignals {
+    interrupt: Option<Signal>,
+    terminate: Option<Signal>,
+}
+
+impl StopSignals {
+    /// Install both handlers (in the runtime's context); with the signals that could not be.
+    fn register() -> (StopSignals, Vec<(&'static str, std::io::Error)>) {
+        let mut unavailable = Vec::new();
+        let mut install = |kind: SignalKind, name: &'static str| match signal(kind) {
+            Ok(handler) => Some(handler),
+            Err(e) => {
+                unavailable.push((name, e));
+                None
+            }
+        };
+        let interrupt = install(SignalKind::interrupt(), "SIGINT");
+        let terminate = install(SignalKind::terminate(), "SIGTERM");
+        (StopSignals { interrupt, terminate }, unavailable)
+    }
+
+    /// The next stop signal, by name: one delivered since the handlers were installed, or the next
+    /// to come. Cancel-safe (tokio's `Signal::recv`), so each phase of the startup races it and
+    /// drops it. With neither signal handled it never fires: the proxy is then stopped by being
+    /// killed, and the broker's last will says `Active=false`.
+    async fn requested(&mut self) -> &'static str {
+        let StopSignals { interrupt, terminate } = self;
+        // WAIT: stop-signal
+        tokio::select! {
+            // WAIT: stop-signal
+            Some(()) = async { interrupt.as_mut()?.recv().await } => "SIGINT",
+            // WAIT: stop-signal
+            Some(()) = async { terminate.as_mut()?.recv().await } => "SIGTERM",
+            () = std::future::pending::<()>() => "none",
         }
-    };
-    // WAIT: shutdown-signal
-    tokio::select! {
-        Ok(()) = tokio::signal::ctrl_c() => {
-            info!(kind = "proxy_stop_requested", signal = "SIGINT", "stop requested");
-        }
-        // WAIT: shutdown-signal
-        Some(()) = async { sigterm.as_mut()?.recv().await } => {
-            info!(kind = "proxy_stop_requested", signal = "SIGTERM", "stop requested");
-        }
-        // With neither signal handled, the shutdown never starts: the proxy is stopped by being
-        // killed, and the broker's last will says `Active=false`.
-        () = std::future::pending() => {}
     }
 }
 
@@ -157,27 +314,38 @@ pub mod built_info {
 mod tests {
     use std::time::Duration;
 
-    /// SIGTERM — how systemd and launchd stop a service — must start the proxy's bounded shutdown
-    /// (`Active=false`, the DISCONNECT, the log flushed), as Ctrl-C does. Unhandled, it ends the
-    /// process on the spot: this test process included.
-    #[tokio::test]
-    async fn sigterm_starts_the_shutdown() {
-        let signal = super::shutdown_signal();
-        tokio::pin!(signal);
-        // Its first polls install its handlers.
-        tokio::select! {
-            () = &mut signal => panic!("the shutdown signal fired before any signal was sent"),
-            () = tokio::time::sleep(Duration::from_millis(200)) => {}
-        }
+    use super::StopSignals;
+
+    fn signal_self(signal: &str) {
         let sent = std::process::Command::new("kill")
-            .args(["-TERM", &std::process::id().to_string()])
+            .args([signal, &std::process::id().to_string()])
             .status()
             .expect("run kill");
         assert!(sent.success(), "kill could not signal the test process");
-        let fired = tokio::time::timeout(Duration::from_secs(5), &mut signal).await;
+    }
+
+    /// SIGINT and SIGTERM — how systemd and launchd stop a service — must each start the proxy's
+    /// stop path (`Active=false`, the DISCONNECT, the log flushed), handled from the moment they
+    /// are registered, before anything waits on them: a signal that arrives during the startup is
+    /// not lost, and does not end the process. Unhandled, either ends the process on the spot —
+    /// this test process included. One test for both: every handler in the process hears each
+    /// signal, so two tests would hear each other's.
+    #[tokio::test]
+    async fn sigint_and_sigterm_start_the_stop_from_their_registration() {
+        let (mut stop, unavailable) = StopSignals::register();
         assert!(
-            fired.is_ok(),
-            "SIGTERM did not start the shutdown within 5 s"
+            unavailable.is_empty(),
+            "the stop signals could not be handled: {unavailable:?}"
         );
+        for (flag, name) in [("-INT", "SIGINT"), ("-TERM", "SIGTERM")] {
+            // Sent before anything waits on it.
+            signal_self(flag);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let fired = tokio::time::timeout(Duration::from_secs(5), stop.requested()).await;
+            assert!(
+                fired == Ok(name),
+                "{name} did not start the stop within 5 s (got {fired:?})"
+            );
+        }
     }
 }

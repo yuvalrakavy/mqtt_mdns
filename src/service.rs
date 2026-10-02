@@ -145,7 +145,7 @@ impl Service {
             // WAIT: service-select
             tokio::select! {
                 event = incoming.recv() => match event {
-                    Some(PumpEvent::Connected) => self.on_connected().await,
+                    Some(PumpEvent::Connected { dropped }) => self.on_connected(dropped).await,
                     Some(PumpEvent::Publish(p)) => self.on_mqtt_publish(p).await,
                     // Only a DISCONNECT ends the proxy's pump, and only shutdown sends one.
                     Some(PumpEvent::Disconnected | PumpEvent::Ended(_)) | None => {
@@ -158,9 +158,19 @@ impl Service {
         }
     }
 
-    async fn on_connected(&mut self) {
-        info!(kind = "mqtt_connected", proxy = %self.cfg.proxy, "connected to broker");
-        publish_active(&self.client, &self.cfg.realm, &self.cfg.proxy, true).await;
+    /// Every CONNACK (fleet class F4): the subscriptions, then `Active=true`, then the proxy's
+    /// whole retained model from its own state. `dropped` names the retained topics whose
+    /// publishes a dropped connection lost (`PumpEvent::Connected`).
+    async fn on_connected(&mut self, dropped: Vec<String>) {
+        // A reconnect's own INFO is the pump's `external_recovered`, once the outage is over: one
+        // here per CONNACK would be an INFO per cycle of a broker that keeps dropping the proxy.
+        if self.first_connect {
+            info!(kind = "mqtt_connected", proxy = %self.cfg.proxy, "connected to broker");
+        } else {
+            debug!(kind = "mqtt_connected", proxy = %self.cfg.proxy, "connected to broker again");
+        }
+        // A clean start keeps no subscription. They go first: a consumer that sees the proxy
+        // live may rely on it hearing the realm.
         // WAIT: mqtt-request
         self.subscribe(&topics::interest_filter(&self.cfg.realm)).await;
         // WAIT: mqtt-request
@@ -184,8 +194,50 @@ impl Service {
             self.subscribe(&topics::service_filter(&self.cfg.realm)).await;
             self.sweep_until = Some(Instant::now() + SWEEP_WINDOW);
         }
+        publish_active(&self.client, &self.cfg.realm, &self.cfg.proxy, true).await;
+        self.republish_catalog(dropped).await;
         self.settle_until = Instant::now() + SETTLE;
         self.settled = false;
+    }
+
+    /// The proxy's retained catalog, from its own state, sent again whole: a broker restarted
+    /// without persistence lost it, and a dropped connection lost whatever it had in flight or
+    /// queued — the service publishes an entry only when it changes, so nothing else would send
+    /// it. Every entry goes out with its current value; and each lost topic of this proxy's that
+    /// the model says is absent gets its clear again (a removal whose clear went down with the
+    /// connection). An inherited entry, still awaiting its confirmation, is left to the sweep.
+    async fn republish_catalog(&self, dropped: Vec<String>) {
+        let mut publishes: Vec<(String, Vec<u8>)> = self
+            .catalog
+            .iter()
+            .map(|((ty, instance_key), entry)| {
+                let topic =
+                    topics::service_topic(&self.cfg.realm, ty, instance_key, &self.cfg.proxy);
+                let payload = serde_json::to_vec(entry).expect("ServiceEntry serializes");
+                (topic, payload)
+            })
+            .collect();
+        for topic in dropped {
+            if let Some(Ok(Parsed::Service { ty, instance_key, proxy })) =
+                topics::parse(&self.cfg.realm, &topic)
+            {
+                let key = (ty, instance_key);
+                if proxy == self.cfg.proxy
+                    && !self.catalog.contains_key(&key)
+                    && !self.inherited.contains_key(&key)
+                {
+                    publishes.push((topic, Vec::new()));
+                }
+            }
+        }
+        if !publishes.is_empty() {
+            debug!(entries = publishes.len(), "catalog sent again");
+        }
+        for (topic, payload) in publishes {
+            if let Err(e) = crate::mqtt::publish_traced(&self.client, topic, true, payload).await {
+                error!(kind = "catalog_publish_failed", error = %e, "publish failed");
+            }
+        }
     }
 
     async fn subscribe(&self, filter: &str) {
@@ -604,10 +656,14 @@ impl Service {
             disconnect_flushed(client, incoming).await
         })
         .await;
+        // Not a WARN: what holds the flush is the broker — down, or not answering — whose outage
+        // is logged as one already, and the last will says the same `Active=false`. The fleet's
+        // kind for a shutdown flush cut short (mqtt_ynca's too).
         if !matches!(flushed, Ok(true)) {
-            warn!(
-                kind = "active_flush_timeout",
-                "Active=false not flushed before the deadline"
+            info!(
+                kind = "bridge_shutdown_cut",
+                bound_ms = SHUTDOWN_FLUSH.as_millis() as u64,
+                "Active=false not flushed within the shutdown bound; the last will says it instead"
             );
         }
         self.mdns.shutdown();

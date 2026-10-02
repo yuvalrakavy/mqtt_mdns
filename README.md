@@ -110,7 +110,11 @@ mqtt_mdns 10.0.1.5 --cleanup 10.0.3.0-24 # retire an old id
 ```
 
 SIGINT (Ctrl-C) or SIGTERM (how systemd and launchd stop a service) shuts the proxy down
-gracefully: mDNS goodbyes, `Active=false`, and the DISCONNECT, within 2 s.
+gracefully: mDNS goodbyes, `Active=false`, and the DISCONNECT, within 2 s. Both are handled from
+the first thing the proxy does, before it reads any configuration: a stop during the startup (the
+logging starting, `--cleanup`, the duplicate-id guard) ends it at once. The process's end is
+bounded too: a thread still in a synchronous call — a broker host name being resolved, a log file
+on a stalled mount — is left behind after 1 s (`shutdown_timeout`, a WARN), not waited for.
 
 Logging and tracing follow the fleet policy (Store's `docs/guides/logging-policy.md`): a file log
 in `logs/` under the working directory, plus GELF and OTLP to logmon as `logging.toml` says.
@@ -130,7 +134,8 @@ cargo build --release
 cargo test --bin mqtt_mdns       # unit and saturation tests: an in-process fake broker on
                                  # 127.0.0.1 (for mDNS, see below)
 cargo test --test wait_registry  # every wait tagged against docs/wait-registry.md
-cargo test --test startup        # the binary as a process: logging never stops it
+cargo test --test startup        # the binary as a process: logging never stops it, and a stop
+                                 # ends a startup stuck in the filesystem
 cargo test --test fabric   # integration: needs an MQTT broker at localhost:1883
                            # and real mDNS (multicast) on a local interface
 ```
@@ -165,20 +170,33 @@ throwaway realm, so a shared broker is safe.
   forwards what arrives on an unbounded queue (a WARN past 1000 unread). rumqttc's request
   channel drains only while the loop is polled, so a full channel is back-pressure on the
   service, never a wait on itself.
-- A broker outage is an INFO at its first failed reconnect attempt (the later ones are DEBUG,
-  counted), one WARN (`external_failure`) once it has lasted 30 s, and an INFO
-  (`external_recovered`, with `down_for_ms` and `attempts`) when the proxy reconnects. A broker
-  that accepts each connection and drops it at once is never that WARN: every CONNACK ends the
-  outage, so each drop is an INFO and each reconnect another.
-- Nothing the proxy queued is lost to a dropped connection. rumqttc 0.25 would drop every
-  request still queued and every publish in flight when its connection drops (its next
-  connection is a clean start); the pump keeps them and hands them to the next connection — the
-  last retained publish per topic, and every other request. A publish the broker took just before
-  the drop may arrive twice; MQTT's QoS 1 allows that.
+- A broker outage is one episode in the log: an INFO (`connection_lost`) at its first failed
+  attempt (the later ones are DEBUG, counted), one WARN (`external_failure`, with `attempts` and
+  `down_for_ms`) once it has lasted 30 s, and an INFO (`external_recovered`, with both) once a new
+  connection proves alive — the broker's first answer to a keep-alive on it, not its CONNACK. A
+  broker that accepts each connection and drops it (a client id another client keeps taking over,
+  a broker restarting in a loop) is one outage that reaches its WARN.
+- Every CONNACK, the proxy subscribes, then announces `Active=true`, then republishes its whole
+  retained catalog from its own state: a broker restarted without persistence lost it, and a
+  dropped connection lost whatever it had in flight or queued (rumqttc 0.25's next connection is
+  a clean start, which drops it). The pump sends none of that again — rumqttc hands the in-flight
+  publishes back in packet-id order, so a resent older value could land after the newer one — but
+  names the retained topics the drop lost, and the proxy sends each its current value: the entry,
+  or the clear of a removal whose clear went down with the connection.
 - A proxy's graceful shutdown publishes `Active=false` and disconnects, waiting until the broker
   closes on the DISCONNECT (so it has taken `Active=false`), all within 2 s; it leaves its
   retained catalog in place: a proxy bounce must not make every service "disappear" realm-wide.
   Consumers gate on `Active`; the startup sweep reconciles stale entries.
+
+Known limits, not done here:
+
+- A removal event (the non-retained `Event/` publish) queued when a connection drops is lost with
+  it; the retained clear it accompanies is not.
+- A broker restored from an older persistence snapshot can bring back an entry the proxy has
+  cleared since; only the startup sweep reconciles that, at the proxy's next start.
+- tracing-init's file and console writers are synchronous: a log destination that stalls (a full
+  pipe, a hung mount) stalls every thread that logs, the stop path included. That is
+  tracing-init's to fix; the proxy bounds what it can around it.
 
 This replaces the original Go `mdnsProxy` (TCP/XML protocol). Full design history and contract
 rationale: `docs/superpowers/specs/2026-06-12-mqtt-mdns-bridge-design.md` in the Store repo.
