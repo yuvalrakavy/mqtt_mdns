@@ -5,7 +5,7 @@
 //! on a local socket the test holds, and it exits at its argument check, before any MQTT or mDNS.
 
 use std::net::UdpSocket;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -79,18 +79,38 @@ impl Bounded {
 
 /// The proxy with `args`, started in `cwd` with the logging configuration at `config`.
 fn proxy(args: &[&str], cwd: &Path, config: &Path) -> Bounded {
-    let child = Command::new(env!("CARGO_BIN_EXE_mqtt_mdns"))
+    launch(args, cwd, config, None, None)
+}
+
+/// [`proxy`], its logging's start first reading `gate` (the proxy's test hook) when given, and
+/// its standard output and error going to `output` when given (piped to the test otherwise).
+fn launch(
+    args: &[&str],
+    cwd: &Path,
+    config: &Path,
+    gate: Option<&Path>,
+    output: Option<&std::io::PipeWriter>,
+) -> Bounded {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mqtt_mdns"));
+    command
         .args(args)
         .current_dir(cwd)
         .env("LOG_CONFIG", config)
         .env_remove("LOG_DESTINATION")
         .env_remove("LOG_LEVEL")
         .env_remove("RUST_LOG")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("start the proxy");
+        .env_remove("MQTT_MDNS_TEST_LOGGING_GATE")
+        .stdin(Stdio::null());
+    if let Some(gate) = gate {
+        command.env("MQTT_MDNS_TEST_LOGGING_GATE", gate);
+    }
+    match output {
+        Some(output) => command
+            .stdout(output.try_clone().expect("share the output pipe"))
+            .stderr(output.try_clone().expect("share the output pipe")),
+        None => command.stdout(Stdio::piped()).stderr(Stdio::piped()),
+    };
+    let child = command.spawn().expect("start the proxy");
     Bounded { child: Some(child) }
 }
 
@@ -166,27 +186,52 @@ fn mkfifo(path: &Path) {
 /// end waits 1 s for the thread stuck in the filesystem, and gives it up.
 const STOP_BOUND: Duration = Duration::from_secs(3);
 
-/// A stop while the startup is stuck in the filesystem (fleet classes F1 and F3). The file log is
-/// a FIFO with no reader, so opening it — part of starting the logging, which comes first — does
-/// not return; tracing-init gives the open up after 5 s, and SIGTERM comes well before that. The
-/// proxy must end by its own stop path, taken while the logging is still starting, within
-/// `STOP_BOUND` — not once the stuck start returns. That takes three things: the stop signals
-/// handled from the first thing `main` does, before the logging configuration is read (unhandled,
-/// SIGTERM killed the process); the logging's start preempted by the stop (started on the main
-/// thread, it held the stop until tracing-init's bound, and the proxy then went on); and the
-/// runtime's end bounded (`shutdown_timeout`: a dropped runtime waits for the stuck thread). The
-/// proxy is given an interface that does not exist, so whatever happens it never reaches mDNS; it
-/// never reaches MQTT either.
+/// `O_NONBLOCK`, to probe a FIFO for a reader without waiting.
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4000;
+/// `ENXIO`: a non-blocking open of a FIFO's write end that has no reader.
+const ENXIO: i32 = 6;
+
+/// A FIFO's write end, opened once a reader is in its open — the proof that reader began; `None`
+/// if none does within `within`. The reader's open then returns, and its read waits for data
+/// that never comes for as long as the returned writer stays open; dropping it ends the read.
+fn hold_once_read(fifo: &Path, within: Duration) -> Option<std::fs::File> {
+    let deadline = Instant::now() + within;
+    loop {
+        let opened = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(fifo);
+        match opened {
+            Ok(writer) => return Some(writer),
+            Err(e) if e.raw_os_error() == Some(ENXIO) && Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10))
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// A stop while the logging's start is stuck in a synchronous call (fleet classes F1 and F3) —
+/// as tracing-init's read of `logging.toml` on a stalled mount would be, a call that never
+/// returns by itself. The proxy's test hook (`MQTT_MDNS_TEST_LOGGING_GATE`) makes the start read
+/// a FIFO this test holds; the test waits for proof the read began (a reader in the FIFO), sends
+/// SIGTERM, and holds the FIFO until the proxy has exited. The proxy must end by its own stop
+/// path, within `STOP_BOUND`. That takes three things: the stop signals handled from the first
+/// thing `main` does, before the logging starts (unhandled, SIGTERM killed the process); the
+/// logging's start preempted by the stop (started on the main thread, it held the stop for good);
+/// and the runtime's end bounded (`shutdown_timeout`: a dropped runtime waits for the stuck thread,
+/// for good). Nothing here depends on how the test is scheduled. The proxy is given an interface
+/// that does not exist, so whatever happens it never reaches mDNS; it never reaches MQTT either.
 #[test]
 fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its_bound() {
-    let scratch = Scratch::new("stalled-log-file");
+    let scratch = Scratch::new("stalled-logging-start");
     let cwd = scratch.path.join("cwd");
-    let logs = cwd.join("logs");
-    std::fs::create_dir_all(&logs).expect("create the log directory");
-    // Today's file and tomorrow's, in case the date turns while the proxy starts.
-    for days in [0, 1] {
-        mkfifo(&logs.join(format!("mdns.{}.log", utc_date(days))));
-    }
+    std::fs::create_dir_all(&cwd).expect("create the working directory");
+    let gate = scratch.path.join("logging-start-gate");
+    mkfifo(&gate);
     let gelf = UdpSocket::bind("127.0.0.1:0").expect("bind a local GELF sink");
     let config = scratch.path.join("logging.toml");
     let toml = format!(
@@ -195,21 +240,18 @@ fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its
     );
     std::fs::write(&config, toml).expect("write the logging configuration");
 
-    let mut proxy = proxy(
+    let mut proxy = launch(
         &["127.0.0.1:1", "--interface", "nohang-no-such-interface"],
         &cwd,
         &config,
+        Some(&gate),
+        None,
     );
-    // A second in: well past the handlers' registration, even on a loaded host, and well before
-    // tracing-init gives the open up — so a proxy whose end waited for the stuck start ends at
-    // least 4 s after the signal, against `STOP_BOUND`'s 3.
-    std::thread::sleep(Duration::from_secs(1));
-    let pid = proxy.running_pid().unwrap_or_else(|| {
-        panic!(
-            "the proxy ended before its stop signal: its startup never stuck on the log file, so this test proves \
-             nothing"
-        )
-    });
+    let held = hold_once_read(&gate, Duration::from_secs(10))
+        .expect("the proxy never began its logging's start (no reader in the gate within 10 s)");
+    let pid = proxy
+        .running_pid()
+        .expect("the proxy ended while its logging's start was held");
     let sent = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .status()
@@ -217,11 +259,11 @@ fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its
     assert!(sent.success(), "kill could not signal the proxy");
     let signalled = Instant::now();
 
-    let output = proxy
-        .output_within(Duration::from_secs(20))
-        .expect("the proxy was still running 20 s after SIGTERM — a startup stuck in the filesystem held its stop");
+    let output = proxy.output_within(Duration::from_secs(10)).expect(
+        "the proxy was still running 10 s after SIGTERM, its logging's start held — its stop waited for a call that \
+         never returns",
+    );
     let took = signalled.elapsed();
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.code().is_some(),
@@ -229,19 +271,18 @@ fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its
         output.status
     );
     assert!(
-        output.status.code() == Some(0)
-            && stdout.contains("Stop requested (SIGTERM) while the logging was starting"),
-        "the proxy did not take the stop while its logging was starting ({}) — the stop waited for the logging's \
-         start: {stdout}{stderr}",
+        output.status.code() == Some(0),
+        "the proxy did not end by its own stop path ({}): {stderr}",
         output.status
     );
     assert!(
         took < STOP_BOUND,
-        "the proxy ended {} ms after SIGTERM, past its {} ms bound — its end waited for the thread stuck in the \
-         filesystem",
+        "the proxy ended {} ms after SIGTERM, past its {} ms bound",
         took.as_millis(),
         STOP_BOUND.as_millis()
     );
+    // Released only now, with the proxy gone.
+    drop(held);
 }
 
 /// The same stalled log file with no stop at all: logging never stops the proxy. tracing-init

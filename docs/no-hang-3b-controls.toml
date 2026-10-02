@@ -617,8 +617,8 @@ argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--tes
 expect_text = "the proxy was killed by SIGTERM"
 guard       = "stop_signals_first"
 
-# The logging started on the main thread, as before: a stop cannot preempt a start stuck in the
-# filesystem — it waits for tracing-init's 5 s bound, and the proxy then goes on (F1, F3).
+# The logging started on the main thread, as before: a stop cannot preempt a start stuck in a
+# synchronous call that never returns (F1, F3).
 [[control]]
 name        = "the_logging_start_is_not_preemptible"
 file        = "src/main.rs"
@@ -626,7 +626,7 @@ anchor      = '''        started = tokio::time::timeout(bound, tokio::task::spaw
 replacement = '''        started = async { Ok::<_, tokio::time::error::Elapsed>(Ok::<_, tokio::task::JoinError>(start())) } => match started { // CONTROL'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_stop_while_the_startup_is_stuck"]
-expect_text = "the proxy did not take the stop while its logging was starting"
+expect_text = "the proxy was still running 10 s after SIGTERM, its logging's start held"
 guard       = "logging_start_preemptible"
 
 # The logging's start unbounded: a start stuck where tracing-init has no bound of its own
@@ -642,7 +642,7 @@ expect_text = "was not given up within 5 s, past its 200 ms bound"
 guard       = "logging_start_bounded"
 
 # The runtime dropped, as `#[tokio::main]` did (F1): its drop waits for the thread stuck in the
-# filesystem — until tracing-init gives the open up, 4 s after the signal; for good before it did.
+# logging's start, for good.
 [[control]]
 name        = "the_runtime_is_dropped"
 file        = "src/main.rs"
@@ -650,7 +650,7 @@ anchor      = '''    runtime.shutdown_timeout(RUNTIME_SHUTDOWN);'''
 replacement = '''    drop(runtime); // CONTROL: a runtime's drop waits for every thread'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_stop_while_the_startup_is_stuck"]
-expect_text = "after SIGTERM, past its 3000 ms bound"
+expect_text = "the proxy was still running 10 s after SIGTERM, its logging's start held"
 guard       = "runtime_end_bounded"
 
 # SIGINT unhandled: the signal ends the (test) process on the spot.

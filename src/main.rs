@@ -192,6 +192,8 @@ async fn start_within<T: Send + 'static>(
 /// proxy running without a log. The guard lives for the rest of the process: dropping it shuts
 /// down tracing-init's OpenTelemetry providers (guard.rs), so spans and OTLP logs would stop.
 fn start_logging() -> Result<TracingGuard, String> {
+    #[cfg(debug_assertions)]
+    hold_for_test();
     tracing_init::TracingInit::builder("mqtt_mdns")
         .log_to_file(true)
         .log_to_gelf_server(true)
@@ -200,6 +202,18 @@ fn start_logging() -> Result<TracingGuard, String> {
         .on_destination_error(OnDestinationError::Skip)
         .init()
         .map_err(|e| e.to_string())
+}
+
+/// A test hook, in debug builds only: `MQTT_MDNS_TEST_LOGGING_GATE` names a file the logging's
+/// start reads before tracing-init's own start. The process tests point it at a FIFO they hold,
+/// which stands in for what they cannot otherwise make: tracing-init reading `logging.toml` on a
+/// stalled mount, a synchronous call that never returns by itself (tracing-init reads only a
+/// regular file, so a FIFO as `LOG_CONFIG` is skipped, not read). Unset, it does nothing.
+#[cfg(debug_assertions)]
+fn hold_for_test() {
+    if let Some(gate) = std::env::var_os("MQTT_MDNS_TEST_LOGGING_GATE") {
+        let _ = std::fs::read(gate);
+    }
 }
 
 /// The proxy, or `--cleanup`. A stop during the startup ends it at once; once the service runs, a
