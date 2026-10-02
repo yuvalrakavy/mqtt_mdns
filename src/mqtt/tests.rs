@@ -85,9 +85,16 @@ async fn the_backlog_logs_nothing_while_it_holds_its_lock() {
         backlog.pushed();
         tx.send(a_publish()).expect("queue a publish");
     }
-    while backlog.depth.load(Ordering::SeqCst) > LOW_WATER {
-        incoming.recv().await;
-    }
+    let drained = timeout(Duration::from_secs(5), async {
+        while backlog.depth.load(Ordering::SeqCst) > LOW_WATER {
+            incoming.recv().await;
+        }
+    })
+    .await;
+    assert!(
+        drained.is_ok(),
+        "reading the queue never brought its depth under the low-water mark"
+    );
     for _ in 0..HIGH_WATER {
         backlog.pushed();
         tx.send(a_publish()).expect("queue a publish");
