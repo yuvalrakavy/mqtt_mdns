@@ -106,39 +106,124 @@ anchor      = '''            let mut dropped: BTreeSet<String> = BTreeSet::new()
                         PumpEvent::Connected {
                             dropped: std::mem::take(&mut dropped).into_iter().collect(),
                         }
-                    }'''
+                    }
+                    Ok(Event::Incoming(Packet::PingResp(_))) => {
+                        outage.alive();
+                        continue;
+                    }
+                    Ok(Event::Incoming(Packet::Publish(publish))) => {
+                        pushed.pushed();
+                        PumpEvent::Publish(publish)
+                    }
+                    Ok(Event::Outgoing(Outgoing::Disconnect)) => {
+                        disconnecting = true;
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(_) if disconnecting => PumpEvent::Disconnected,
+                    // Every client handle is gone: nothing more can be asked of it.
+                    Err(ConnectionError::RequestsDone) => return,
+                    Err(e) => match on_error {
+                        OnError::End => PumpEvent::Ended(e.to_string()),
+                        OnError::Retry => {
+                            // rumqttc 0.25's clean-up after a failed poll moves the in-flight
+                            // publishes to `pending` but leaves a packet-id collision standing,
+                            // and while one stands the event loop takes no request — waiting for
+                            // a PUBACK that cannot come once the connection is gone. Move it with
+                            // the rest (`MqttState::clean`), after the in-flight publishes and
+                            // before the requests it was taken ahead of. (`End` never polls this
+                            // loop again.)
+                            if let Some(publish) = events.state.collision.take() {
+                                let at = events
+                                    .pending
+                                    .iter()
+                                    .position(|r| !matches!(r, Request::Publish(p) if p.pkid != 0))
+                                    .unwrap_or(events.pending.len());
+                                events.pending.insert(at, Request::Publish(publish));
+                            }
+                            // That clean-up has also drained the request channel into `pending`,
+                            // which the next connection clears (a clean start). Nothing of it is
+                            // sent again from here (see `Pump`): the owner is told which retained
+                            // topics it held, and republishes its own state for them.
+                            for request in &events.pending {
+                                if let Request::Publish(publish) = request {
+                                    if publish.retain {
+                                        dropped.insert(
+                                            String::from_utf8_lossy(&publish.topic).into_owned(),
+                                        );
+                                    }
+                                }
+                            }'''
 replacement = '''            let mut dropped: BTreeSet<String> = BTreeSet::new();
-            // CONTROL: the replay of round 1.
+            // CONTROL: round 1's replay, restored.
             let mut replay: std::collections::VecDeque<Request> = std::collections::VecDeque::new();
             loop {
-                if !events.pending.is_empty() {
-                    for mut request in events.pending.drain(..) {
-                        if let Request::Publish(publish) = &mut request {
-                            publish.pkid = 0;
-                        }
-                        replay.push_back(request);
-                    }
-                    let mut seen = std::collections::HashSet::new();
-                    let mut kept = std::collections::VecDeque::new();
-                    while let Some(request) = replay.pop_back() {
-                        if let Request::Publish(publish) = &request {
-                            if publish.retain && !seen.insert(publish.topic.clone()) {
-                                continue;
-                            }
-                        }
-                        kept.push_front(request);
-                    }
-                    replay = kept;
-                }
                 // WAIT: mqtt-poll
                 let event = match events.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         outage.connected(std::time::Instant::now());
+                        replay.append(&mut events.pending);
                         events.pending = std::mem::take(&mut replay);
                         PumpEvent::Connected {
                             dropped: std::mem::take(&mut dropped).into_iter().collect(),
                         }
-                    }'''
+                    }
+                    Ok(Event::Incoming(Packet::PingResp(_))) => {
+                        outage.alive();
+                        continue;
+                    }
+                    Ok(Event::Incoming(Packet::Publish(publish))) => {
+                        pushed.pushed();
+                        PumpEvent::Publish(publish)
+                    }
+                    Ok(Event::Outgoing(Outgoing::Disconnect)) => {
+                        disconnecting = true;
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(_) if disconnecting => PumpEvent::Disconnected,
+                    // Every client handle is gone: nothing more can be asked of it.
+                    Err(ConnectionError::RequestsDone) => return,
+                    Err(e) => match on_error {
+                        OnError::End => PumpEvent::Ended(e.to_string()),
+                        OnError::Retry => {
+                            // rumqttc 0.25's clean-up after a failed poll moves the in-flight
+                            // publishes to `pending` but leaves a packet-id collision standing,
+                            // and while one stands the event loop takes no request — waiting for
+                            // a PUBACK that cannot come once the connection is gone. Move it with
+                            // the rest (`MqttState::clean`), after the in-flight publishes and
+                            // before the requests it was taken ahead of. (`End` never polls this
+                            // loop again.)
+                            if let Some(publish) = events.state.collision.take() {
+                                let at = events
+                                    .pending
+                                    .iter()
+                                    .position(|r| !matches!(r, Request::Publish(p) if p.pkid != 0))
+                                    .unwrap_or(events.pending.len());
+                                events.pending.insert(at, Request::Publish(publish));
+                            }
+                            // That clean-up has also drained the request channel into `pending`,
+                            // which the next connection clears (a clean start). Nothing of it is
+                            // sent again from here (see `Pump`): the owner is told which retained
+                            // topics it held, and republishes its own state for them.
+                            for mut request in events.pending.drain(..) {
+                                if let Request::Publish(publish) = &mut request {
+                                    publish.pkid = 0;
+                                }
+                                replay.push_back(request);
+                            }
+                            let mut seen = std::collections::HashSet::new();
+                            let mut kept = std::collections::VecDeque::new();
+                            while let Some(request) = replay.pop_back() {
+                                if let Request::Publish(publish) = &request {
+                                    if publish.retain && !seen.insert(publish.topic.clone()) {
+                                        continue;
+                                    }
+                                }
+                                kept.push_front(request);
+                            }
+                            replay = kept;
+                            let _ = &mut dropped;'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_newer_retained_value_in_flight_at_a_drop"]
 expect_text = "an older value was sent after the newer one"
@@ -157,28 +242,124 @@ anchor      = '''            let mut dropped: BTreeSet<String> = BTreeSet::new()
                         PumpEvent::Connected {
                             dropped: std::mem::take(&mut dropped).into_iter().collect(),
                         }
-                    }'''
+                    }
+                    Ok(Event::Incoming(Packet::PingResp(_))) => {
+                        outage.alive();
+                        continue;
+                    }
+                    Ok(Event::Incoming(Packet::Publish(publish))) => {
+                        pushed.pushed();
+                        PumpEvent::Publish(publish)
+                    }
+                    Ok(Event::Outgoing(Outgoing::Disconnect)) => {
+                        disconnecting = true;
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(_) if disconnecting => PumpEvent::Disconnected,
+                    // Every client handle is gone: nothing more can be asked of it.
+                    Err(ConnectionError::RequestsDone) => return,
+                    Err(e) => match on_error {
+                        OnError::End => PumpEvent::Ended(e.to_string()),
+                        OnError::Retry => {
+                            // rumqttc 0.25's clean-up after a failed poll moves the in-flight
+                            // publishes to `pending` but leaves a packet-id collision standing,
+                            // and while one stands the event loop takes no request — waiting for
+                            // a PUBACK that cannot come once the connection is gone. Move it with
+                            // the rest (`MqttState::clean`), after the in-flight publishes and
+                            // before the requests it was taken ahead of. (`End` never polls this
+                            // loop again.)
+                            if let Some(publish) = events.state.collision.take() {
+                                let at = events
+                                    .pending
+                                    .iter()
+                                    .position(|r| !matches!(r, Request::Publish(p) if p.pkid != 0))
+                                    .unwrap_or(events.pending.len());
+                                events.pending.insert(at, Request::Publish(publish));
+                            }
+                            // That clean-up has also drained the request channel into `pending`,
+                            // which the next connection clears (a clean start). Nothing of it is
+                            // sent again from here (see `Pump`): the owner is told which retained
+                            // topics it held, and republishes its own state for them.
+                            for request in &events.pending {
+                                if let Request::Publish(publish) = request {
+                                    if publish.retain {
+                                        dropped.insert(
+                                            String::from_utf8_lossy(&publish.topic).into_owned(),
+                                        );
+                                    }
+                                }
+                            }'''
 replacement = '''            let mut dropped: BTreeSet<String> = BTreeSet::new();
-            // CONTROL: the replay of round 1, subscriptions included.
+            // CONTROL: round 1's replay, restored.
             let mut replay: std::collections::VecDeque<Request> = std::collections::VecDeque::new();
             loop {
-                if !events.pending.is_empty() {
-                    for mut request in events.pending.drain(..) {
-                        if let Request::Publish(publish) = &mut request {
-                            publish.pkid = 0;
-                        }
-                        replay.push_back(request);
-                    }
-                }
                 // WAIT: mqtt-poll
                 let event = match events.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         outage.connected(std::time::Instant::now());
+                        replay.append(&mut events.pending);
                         events.pending = std::mem::take(&mut replay);
                         PumpEvent::Connected {
                             dropped: std::mem::take(&mut dropped).into_iter().collect(),
                         }
-                    }'''
+                    }
+                    Ok(Event::Incoming(Packet::PingResp(_))) => {
+                        outage.alive();
+                        continue;
+                    }
+                    Ok(Event::Incoming(Packet::Publish(publish))) => {
+                        pushed.pushed();
+                        PumpEvent::Publish(publish)
+                    }
+                    Ok(Event::Outgoing(Outgoing::Disconnect)) => {
+                        disconnecting = true;
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(_) if disconnecting => PumpEvent::Disconnected,
+                    // Every client handle is gone: nothing more can be asked of it.
+                    Err(ConnectionError::RequestsDone) => return,
+                    Err(e) => match on_error {
+                        OnError::End => PumpEvent::Ended(e.to_string()),
+                        OnError::Retry => {
+                            // rumqttc 0.25's clean-up after a failed poll moves the in-flight
+                            // publishes to `pending` but leaves a packet-id collision standing,
+                            // and while one stands the event loop takes no request — waiting for
+                            // a PUBACK that cannot come once the connection is gone. Move it with
+                            // the rest (`MqttState::clean`), after the in-flight publishes and
+                            // before the requests it was taken ahead of. (`End` never polls this
+                            // loop again.)
+                            if let Some(publish) = events.state.collision.take() {
+                                let at = events
+                                    .pending
+                                    .iter()
+                                    .position(|r| !matches!(r, Request::Publish(p) if p.pkid != 0))
+                                    .unwrap_or(events.pending.len());
+                                events.pending.insert(at, Request::Publish(publish));
+                            }
+                            // That clean-up has also drained the request channel into `pending`,
+                            // which the next connection clears (a clean start). Nothing of it is
+                            // sent again from here (see `Pump`): the owner is told which retained
+                            // topics it held, and republishes its own state for them.
+                            for mut request in events.pending.drain(..) {
+                                if let Request::Publish(publish) = &mut request {
+                                    publish.pkid = 0;
+                                }
+                                replay.push_back(request);
+                            }
+                            let mut seen = std::collections::HashSet::new();
+                            let mut kept = std::collections::VecDeque::new();
+                            while let Some(request) = replay.pop_back() {
+                                if let Request::Publish(publish) = &request {
+                                    if publish.retain && !seen.insert(publish.topic.clone()) {
+                                        continue;
+                                    }
+                                }
+                                kept.push_front(request);
+                            }
+                            replay = kept;
+                            let _ = &mut dropped;'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_subscription_queued_at_a_drop"]
 expect_text = "the pump sent again a subscription its last connection had not delivered"
@@ -436,7 +617,7 @@ anchor      = '''        let interrupt = install(SignalKind::interrupt(), "SIGIN
 replacement = '''        let interrupt: Option<Signal> = None; // CONTROL'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigint_and_sigterm_start_the_stop"]
-expect_text = "SIGINT: interrupt"
+expect_text = "SIGINT: terminal interrupt signal"
 guard       = "sigint_handled"
 
 # SIGTERM unhandled, as before 3b: the signal ends the (test) process on the spot.
