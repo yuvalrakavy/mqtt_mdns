@@ -653,6 +653,44 @@ argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--tes
 expect_text = "the proxy was still running 10 s after SIGTERM, its logging's start held"
 guard       = "runtime_end_bounded"
 
+# The stop that arrives while the logging starts printed, as before (re-review 3, B2): on an output
+# that has stopped draining, the stop waits for good.
+[[control]]
+name        = "the_stop_is_printed"
+file        = "src/main.rs"
+anchor      = '''        Started::Stopped => return (ExitCode::SUCCESS, None),'''
+replacement = '''        Started::Stopped => {
+            println!("Stop requested while the logging was starting"); // CONTROL
+            return (ExitCode::SUCCESS, None);
+        }'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_stop_while_the_logging_starts_does_not_wait"]
+expect_text = "its stop waited on an output that has stopped draining"
+guard       = "stop_not_printed"
+
+# The logging's summary printed, as before (B2): on an output that has stopped draining, the
+# startup waits for good.
+[[control]]
+name        = "the_logging_summary_is_printed"
+file        = "src/main.rs"
+anchor      = '''            info!(summary = %guard, version = %get_version(), "logging started");'''
+replacement = '''            println!("Logging: {guard}"); // CONTROL'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_startup_whose_output_has_stopped_draining"]
+expect_text = "its startup waited on an output that has stopped draining"
+guard       = "summary_through_tracing"
+
+# A note on stderr waited for without its bound (B2): a stalled stderr holds the refusal to start.
+[[control]]
+name        = "a_note_is_waited_for_without_a_bound"
+file        = "src/main.rs"
+anchor      = '''        let _ = done.recv_timeout(NOTE_BOUND);'''
+replacement = '''        let _ = done.recv(); // CONTROL'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_startup_whose_output_has_stopped_draining"]
+expect_text = "its startup waited on an output that has stopped draining"
+guard       = "note_bounded"
+
 # SIGINT unhandled: the signal ends the (test) process on the spot.
 [[control]]
 name        = "sigint_is_not_handled"

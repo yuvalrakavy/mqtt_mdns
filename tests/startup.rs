@@ -3,6 +3,8 @@
 //!
 //! The child is pointed at a `logging.toml` of the test's own (`LOG_CONFIG`) that keeps its GELF
 //! on a local socket the test holds, and it exits at its argument check, before any MQTT or mDNS.
+//! What it says about its start — the logging's summary — goes through tracing, so the tests read
+//! it from that socket.
 
 use std::net::UdpSocket;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -56,6 +58,23 @@ impl Bounded {
         }
     }
 
+    /// Its exit status, once it exits; `None` if it is still running after `within` (it is then
+    /// killed). Its output is not read.
+    fn status_within(mut self, within: Duration) -> Option<std::process::ExitStatus> {
+        let deadline = Instant::now() + within;
+        loop {
+            let child = self.child.as_mut().expect("the child");
+            match child.try_wait().expect("poll the child") {
+                Some(status) => {
+                    self.child = None;
+                    return Some(status);
+                }
+                None if Instant::now() >= deadline => return None,
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+    }
+
     /// Its output, once it exits; `None` if it is still running after `within` (it is then killed).
     fn output_within(mut self, within: Duration) -> Option<Output> {
         let deadline = Instant::now() + within;
@@ -89,7 +108,7 @@ fn launch(
     cwd: &Path,
     config: &Path,
     gate: Option<&Path>,
-    output: Option<&std::io::PipeWriter>,
+    output: Option<&std::fs::File>,
 ) -> Bounded {
     let mut command = Command::new(env!("CARGO_BIN_EXE_mqtt_mdns"));
     command
@@ -112,6 +131,26 @@ fn launch(
     };
     let child = command.spawn().expect("start the proxy");
     Bounded { child: Some(child) }
+}
+
+/// The GELF records the proxy sent to `sink`, each as its raw JSON — read once the proxy has
+/// exited, so every one it sent is already waiting.
+fn gelf_records(sink: &UdpSocket) -> Vec<String> {
+    sink.set_read_timeout(Some(Duration::from_millis(500)))
+        .expect("bound the GELF sink's reads");
+    let mut records = Vec::new();
+    let mut buffer = vec![0u8; 65536];
+    while let Ok(n) = sink.recv(&mut buffer) {
+        records.push(String::from_utf8_lossy(&buffer[..n]).into_owned());
+    }
+    records
+}
+
+/// The logging's summary the proxy logged at its start, from its GELF records.
+fn logging_summary(sink: &UdpSocket) -> Option<String> {
+    gelf_records(sink)
+        .into_iter()
+        .find(|record| record.contains("logging started"))
 }
 
 /// The proxy's file log goes to `logs/` under its working directory, and the file destination
@@ -138,7 +177,6 @@ fn a_log_destination_that_cannot_start_does_not_stop_the_proxy() {
     let output = proxy(&["127.0.0.1:1", "--realm", "bad/realm"], &cwd, &config)
         .output_within(Duration::from_secs(20))
         .expect("the proxy was still running 20 s after it started");
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.code() == Some(2) && stderr.contains("Invalid realm name"),
@@ -146,9 +184,9 @@ fn a_log_destination_that_cannot_start_does_not_stop_the_proxy() {
          ({}): {stderr}",
         output.status
     );
-    let summary = stdout.lines().find(|l| l.starts_with("Logging: "));
+    let summary = logging_summary(&gelf);
     assert!(
-        summary.is_some_and(|s| s.contains("gelf(") && s.contains("file(SKIPPED")),
+        summary.as_deref().is_some_and(|s| s.contains("gelf(") && s.contains("file(SKIPPED")),
         "the file destination failing stopped the others: the proxy runs with no log at all \
          (summary {summary:?}): {stderr}"
     );
@@ -314,14 +352,143 @@ fn a_log_file_stuck_in_the_filesystem_does_not_stop_the_proxy() {
     )
     .output_within(Duration::from_secs(30))
     .expect("the proxy was still running 30 s after it started — a log file stuck in the filesystem stopped it");
-    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    let summary = stdout.lines().find(|l| l.starts_with("Logging: "));
+    let summary = logging_summary(&gelf);
     assert!(
         output.status.code() == Some(2)
-            && summary.is_some_and(|s| s.contains("file(SKIPPED") && s.contains("gelf("))
+            && summary.as_deref().is_some_and(|s| s.contains("file(SKIPPED") && s.contains("gelf("))
             && stderr.contains("Interface selection failed"),
         "the proxy did not go on, logging without the stuck file ({}; summary {summary:?}): {stderr}",
         output.status
+    );
+}
+
+/// An output pipe that has stopped draining, as a supervisor's can: a FIFO with a reader that
+/// never reads, filled to capacity, and a blocking write end for the proxy's standard output and
+/// error — its first write there waits for good.
+struct StalledOutput {
+    /// The proxy's end: blocking, so a write to the full pipe waits.
+    writer: std::fs::File,
+    _reader: std::fs::File,
+    _filler: std::fs::File,
+}
+
+impl StalledOutput {
+    fn new(fifo: &Path) -> StalledOutput {
+        mkfifo(fifo);
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NONBLOCK)
+            .open(fifo)
+            .expect("open the output pipe's reader");
+        let mut filler = std::fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(O_NONBLOCK)
+            .open(fifo)
+            .expect("open the output pipe's filler");
+        let chunk = [b'x'; 4096];
+        loop {
+            match std::io::Write::write(&mut filler, &chunk) {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("fill the output pipe: {e}"),
+            }
+        }
+        let writer = std::fs::OpenOptions::new()
+            .write(true)
+            .open(fifo)
+            .expect("open the output pipe's writer");
+        StalledOutput {
+            writer,
+            _reader: reader,
+            _filler: filler,
+        }
+    }
+}
+
+/// A stop while the logging's start is held, with the proxy's standard output and error stalled
+/// (re-review 3, B2): its stop path must not wait on them. Printing that the stop arrived, on a
+/// pipe that has stopped draining, held it for good.
+#[test]
+fn a_stop_while_the_logging_starts_does_not_wait_on_a_stalled_output() {
+    let scratch = Scratch::new("stalled-output-stop");
+    let cwd = scratch.path.join("cwd");
+    std::fs::create_dir_all(&cwd).expect("create the working directory");
+    let gate = scratch.path.join("logging-start-gate");
+    mkfifo(&gate);
+    let output = StalledOutput::new(&scratch.path.join("output"));
+    let gelf = UdpSocket::bind("127.0.0.1:0").expect("bind a local GELF sink");
+    let config = scratch.path.join("logging.toml");
+    let toml = format!(
+        "[logging]\ndestination = \"+g\"\n\n[logging.gelf]\naddress = \"{}\"\n",
+        gelf.local_addr().expect("the GELF sink's address")
+    );
+    std::fs::write(&config, toml).expect("write the logging configuration");
+
+    let mut proxy = launch(
+        &["127.0.0.1:1", "--interface", "nohang-no-such-interface"],
+        &cwd,
+        &config,
+        Some(&gate),
+        Some(&output.writer),
+    );
+    let held = hold_once_read(&gate, Duration::from_secs(10))
+        .expect("the proxy never began its logging's start (no reader in the gate within 10 s)");
+    let pid = proxy
+        .running_pid()
+        .expect("the proxy ended while its logging's start was held");
+    let sent = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(sent.success(), "kill could not signal the proxy");
+
+    let ended = proxy.status_within(Duration::from_secs(10));
+    assert!(
+        ended.is_some_and(|status| status.code() == Some(0)),
+        "the proxy had not ended by its stop path 10 s after SIGTERM ({ended:?}) — its stop waited on an output that \
+         has stopped draining"
+    );
+    drop(held);
+}
+
+/// A whole startup with the proxy's standard output and error stalled (re-review 3, B2): the
+/// lifecycle messages go through tracing, whose destinations drop lines rather than wait, so the
+/// proxy gets as far as the interface it is given — which does not exist — and ends there, and
+/// says why in its log. Printing its logging summary on a pipe that has stopped draining held it
+/// for good. (A note on stderr for whoever runs it by hand is waited for 250 ms at most.)
+#[test]
+fn a_startup_whose_output_has_stopped_draining_still_ends() {
+    let scratch = Scratch::new("stalled-output-start");
+    let cwd = scratch.path.join("cwd");
+    std::fs::create_dir_all(&cwd).expect("create the working directory");
+    let output = StalledOutput::new(&scratch.path.join("output"));
+    let gelf = UdpSocket::bind("127.0.0.1:0").expect("bind a local GELF sink");
+    let config = scratch.path.join("logging.toml");
+    let toml = format!(
+        "[logging]\ndestination = \"+g\"\n\n[logging.gelf]\naddress = \"{}\"\n",
+        gelf.local_addr().expect("the GELF sink's address")
+    );
+    std::fs::write(&config, toml).expect("write the logging configuration");
+
+    let proxy = launch(
+        &["127.0.0.1:1", "--interface", "nohang-no-such-interface"],
+        &cwd,
+        &config,
+        None,
+        Some(&output.writer),
+    );
+    let ended = proxy.status_within(Duration::from_secs(20));
+    assert!(
+        ended.is_some_and(|status| status.code() == Some(2)),
+        "the proxy had not ended at its interface check 20 s after it started ({ended:?}) — its startup waited on an \
+         output that has stopped draining"
+    );
+    // In its GELF records: on a first start the file log is skipped here, since tracing-appender
+    // reports the missing `logs/` on stderr while opening it, and tracing-init gives that open up.
+    let records = gelf_records(&gelf);
+    assert!(
+        records.iter().any(|record| record.contains("startup_failed")),
+        "the proxy ended without saying why in its log (no `startup_failed` among its GELF records: {records:?})"
     );
 }

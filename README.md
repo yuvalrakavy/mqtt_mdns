@@ -109,6 +109,14 @@ mqtt_mdns 10.0.1.5 --proxy-id tlv        # production deployment
 mqtt_mdns 10.0.1.5 --cleanup 10.0.3.0-24 # retire an old id
 ```
 
+What the proxy says about its life — its logging's summary, its version, a stop, a refusal to
+start — goes through tracing, whose destinations drop lines rather than wait. Only what tracing
+cannot carry (the logging is not running) or a person at a terminal must see (a start refused) is
+also noted on stderr, from a thread the proxy waits on for 250 ms at most, so an output nobody
+drains (a supervisor's pipe that has stopped) never holds its start or its stop. The interactive
+command line's own output is the exception: rustop's usage and argument errors (`--help`, a bad
+option), and `--cleanup`'s result.
+
 SIGINT (Ctrl-C) or SIGTERM (how systemd and launchd stop a service) shuts the proxy down
 gracefully: mDNS goodbyes, `Active=false`, and the DISCONNECT, within 2 s. Both are handled from
 the first thing the proxy does, before it reads any configuration: a stop during the startup (the

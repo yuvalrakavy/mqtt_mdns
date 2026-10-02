@@ -29,6 +29,8 @@ const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
 /// then the destination is skipped), so this is past their sum: it catches what tracing-init does
 /// synchronously and without a bound — finding and reading `logging.toml`, on a stalled mount.
 const LOGGING_START: Duration = Duration::from_secs(15);
+/// How long a note on stderr may take to go out before the proxy goes on without waiting for it.
+const NOTE_BOUND: Duration = Duration::from_millis(250);
 
 /// What the command line asks for.
 struct Options {
@@ -53,7 +55,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(e) => {
-            eprintln!("Cannot start the async runtime: {e}");
+            note(format!("Cannot start the async runtime: {e}"));
             return ExitCode::FAILURE;
         }
     };
@@ -91,6 +93,30 @@ fn main() -> ExitCode {
     code
 }
 
+/// A note on stderr for whoever runs the proxy by hand: a reason it will not start, or that it runs
+/// without its log. Everything the proxy says goes through tracing — whose destinations drop lines
+/// rather than wait — and a note is for what tracing cannot carry (the logging is not running) or
+/// a person at a terminal must see (a start refused). It is written on a thread of its own and
+/// waited for at most [`NOTE_BOUND`]: a stderr nobody drains, such as a supervisor's pipe that has
+/// stopped, holds that thread, never the proxy's start or its stop, and the process's exit ends it.
+/// The only output not routed so is the interactive command line's own: rustop's usage and
+/// argument errors (`--help`, a bad option; before anything has started), and `--cleanup`'s result,
+/// a maintenance command run by hand.
+fn note(message: String) {
+    let (written, done) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("mdns-note".into())
+        .spawn(move || {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "{message}");
+            let _ = written.send(());
+        });
+    if spawned.is_ok() {
+        // WAIT: stderr-note
+        let _ = done.recv_timeout(NOTE_BOUND);
+    }
+}
+
 /// End the runtime within [`RUNTIME_SHUTDOWN`]: its tasks are dropped, and a thread still in a
 /// synchronous call is left behind (the process's exit ends it), with one WARN.
 fn end_runtime(runtime: tokio::runtime::Runtime) {
@@ -123,24 +149,23 @@ async fn proxy(
     // WAIT: stop-signal
     let logging = match start_within(start_logging, LOGGING_START, stop.requested()).await {
         Started::Done(Ok(guard)) => {
-            println!("Logging: {guard}");
+            info!(summary = %guard, version = %get_version(), "logging started");
             Some(guard)
         }
         Started::Done(Err(e)) => {
-            eprintln!("Logging did not start, running without it: {e}");
+            note(format!("Logging did not start, running without it: {e}"));
             None
         }
         Started::TimedOut => {
-            eprintln!(
+            note(format!(
                 "Logging did not start within {} s (a stalled filesystem?); running without it",
                 LOGGING_START.as_secs()
-            );
+            ));
             None
         }
-        Started::Stopped(signal) => {
-            println!("Stop requested ({signal}) while the logging was starting");
-            return (ExitCode::SUCCESS, None);
-        }
+        // Nothing is said: there is no log yet to say it in, and the stop must not wait on an
+        // output to say it there.
+        Started::Stopped => return (ExitCode::SUCCESS, None),
     };
     for (signal, error) in unavailable {
         warn!(
@@ -150,10 +175,9 @@ async fn proxy(
             "cannot handle a stop signal; it will end the proxy without its shutdown"
         );
         if logging.is_none() {
-            eprintln!("Cannot handle {signal} ({error}); it will end the proxy without its shutdown");
+            note(format!("Cannot handle {signal} ({error}); it will end the proxy without its shutdown"));
         }
     }
-    println!("{}", get_version());
     let code = run(options, stop).await;
     (code, logging)
 }
@@ -165,7 +189,7 @@ enum Started<T> {
     /// It had not returned within its bound; its thread is left behind.
     TimedOut,
     /// A stop signal came first.
-    Stopped(&'static str),
+    Stopped,
 }
 
 /// Run `start` — synchronous, and able to stall in the filesystem — on a blocking thread, giving
@@ -182,7 +206,7 @@ async fn start_within<T: Send + 'static>(
             Ok(Err(e)) => Started::Done(Err(e.to_string())),
             Err(_) => Started::TimedOut,
         },
-        signal = stop => Started::Stopped(signal),
+        _ = stop => Started::Stopped,
     }
 }
 
@@ -220,10 +244,13 @@ fn hold_for_test() {
 /// stop starts its bounded shutdown.
 async fn run(options: Options, stop: &mut StopSignals) -> ExitCode {
     if let Err(reason) = topics::validate_realm(&options.realm) {
-        eprintln!("Invalid realm name: {reason}");
+        warn!(kind = "startup_failed", reason, "invalid realm name; not starting");
+        note(format!("Invalid realm name: {reason}"));
         return ExitCode::from(2);
     }
 
+    // `--cleanup` is a maintenance command run by hand: its outcome is for the terminal, on
+    // stdout and stderr like the command line's own output (see `note`).
     if let Some(old_id) = &options.cleanup {
         // WAIT: startup-stop
         let cleaned = tokio::select! {
@@ -252,7 +279,8 @@ async fn run(options: Options, stop: &mut StopSignals) -> ExitCode {
     let iface = match identity::resolve_interface(options.interface.as_deref()) {
         Ok(iface) => iface,
         Err(reason) => {
-            eprintln!("Interface selection failed: {reason}");
+            warn!(kind = "startup_failed", reason, "interface selection failed; not starting");
+            note(format!("Interface selection failed: {reason}"));
             return ExitCode::from(2);
         }
     };
@@ -262,7 +290,6 @@ async fn run(options: Options, stop: &mut StopSignals) -> ExitCode {
         .unwrap_or_else(|| identity::default_proxy_id(&iface));
     info!(kind = "proxy_starting", realm = %options.realm, proxy = %proxy_id,
           interface = %iface.name, "starting");
-    println!("Realm {:?}, proxy id {:?}, serving interface {}", options.realm, proxy_id, iface.name);
 
     // WAIT: startup-stop
     let guarded = tokio::select! {
@@ -274,7 +301,7 @@ async fn run(options: Options, stop: &mut StopSignals) -> ExitCode {
     };
     if let Err(e) = guarded {
         tracing::error!(kind = "proxy_id_claimed", proxy = %proxy_id, "refusing to start: {e}");
-        eprintln!("{e}");
+        note(e.to_string());
         return ExitCode::FAILURE;
     }
     info!(kind = "guard_passed", proxy = %proxy_id, "duplicate-id guard passed");
@@ -283,7 +310,7 @@ async fn run(options: Options, stop: &mut StopSignals) -> ExitCode {
         Ok(mdns) => mdns,
         Err(e) => {
             tracing::error!(kind = "mdns_init_failed", "cannot initialize mDNS: {e}");
-            eprintln!("Cannot initialize mDNS: {e}");
+            note(format!("Cannot initialize mDNS: {e}"));
             return ExitCode::FAILURE;
         }
     };
@@ -308,7 +335,7 @@ async fn run(options: Options, stop: &mut StopSignals) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             tracing::error!(kind = "service_failed", error = %e, "service stopped on an error");
-            eprintln!("Service error: {e}");
+            note(format!("Service error: {e}"));
             ExitCode::FAILURE
         }
     }
