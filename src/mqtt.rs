@@ -6,6 +6,7 @@ use rumqttc::v5::mqttbytes::v5::{LastWill, Packet, Publish};
 use rumqttc::v5::mqttbytes::QoS;
 use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions, Request};
 use rumqttc::Outgoing;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -194,7 +195,8 @@ impl Outage {
 /// rumqttc's request channel drains only while the event loop is polled, so the
 /// task that polls waits on nothing else — no publish, no subscribe, no bounded
 /// send — and forwards what arrives on an unbounded queue. Dropping it stops the
-/// task.
+/// task. One that reconnects ([`OnError::Retry`]) hands each new connection what
+/// the last one had not delivered, which rumqttc would drop.
 pub struct Pump {
     task: tokio::task::JoinHandle<()>,
 }
@@ -247,11 +249,17 @@ impl Pump {
             // connection's end is then the broker's answer, not a failure.
             let mut disconnecting = false;
             let mut outage = Outage::default();
+            // What the last connection had not delivered when it dropped, for the next one (see
+            // the error arm).
+            let mut replay: VecDeque<Request> = VecDeque::new();
             loop {
                 // WAIT: mqtt-poll
                 let event = match events.poll().await {
                     Ok(Event::Incoming(Packet::ConnAck(_))) => {
                         outage.connected(std::time::Instant::now());
+                        // Ahead of anything rumqttc kept itself (nothing, on a clean start).
+                        replay.append(&mut events.pending);
+                        events.pending = std::mem::take(&mut replay);
                         PumpEvent::Connected
                     }
                     Ok(Event::Incoming(Packet::Publish(publish))) => {
@@ -273,10 +281,30 @@ impl Pump {
                             // publishes to `pending` but leaves a packet-id collision standing,
                             // and while one stands the event loop takes no request — waiting for
                             // a PUBACK that cannot come once the connection is gone. Move it with
-                            // the rest (`MqttState::clean`). (`End` never polls this loop again.)
+                            // the rest (`MqttState::clean`), after the in-flight publishes and
+                            // before the requests it was taken ahead of. (`End` never polls this
+                            // loop again.)
                             if let Some(publish) = events.state.collision.take() {
-                                events.pending.push_back(Request::Publish(publish));
+                                let at = events
+                                    .pending
+                                    .iter()
+                                    .position(|r| !matches!(r, Request::Publish(p) if p.pkid != 0))
+                                    .unwrap_or(events.pending.len());
+                                events.pending.insert(at, Request::Publish(publish));
                             }
+                            // That clean-up has also drained the request channel into `pending`,
+                            // and the next connection clears `pending` (a clean start has no
+                            // session to resume): everything not yet delivered would be dropped,
+                            // catalog entries and clears included. Keep it for the next
+                            // connection, with fresh packet ids — the new session knows none of
+                            // the old ones.
+                            for mut request in events.pending.drain(..) {
+                                if let Request::Publish(publish) = &mut request {
+                                    publish.pkid = 0;
+                                }
+                                replay.push_back(request);
+                            }
+                            coalesce_retained(&mut replay);
                             outage.failed(&e, std::time::Instant::now());
                             tokio::time::sleep(RETRY).await;
                             continue;
@@ -291,6 +319,23 @@ impl Pump {
         });
         (Pump { task }, Incoming { rx, backlog })
     }
+}
+
+/// Keep only the last retained publish per topic — a retained topic's state is its last value —
+/// so what a pump keeps for the next connection is bounded by the proxy's state, not by how many
+/// connections a flapping broker accepts and drops (each reconnect queues an `Active` of its own).
+fn coalesce_retained(requests: &mut VecDeque<Request>) {
+    let mut seen = std::collections::HashSet::new();
+    let mut kept = VecDeque::with_capacity(requests.len());
+    while let Some(request) = requests.pop_back() {
+        if let Request::Publish(publish) = &request {
+            if publish.retain && !seen.insert(publish.topic.clone()) {
+                continue;
+            }
+        }
+        kept.push_front(request);
+    }
+    *requests = kept;
 }
 
 /// Queue this client's DISCONNECT and wait until the broker closes the

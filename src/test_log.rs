@@ -5,13 +5,13 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use tracing::field::{Field, Visit};
 use tracing::level_filters::LevelFilter;
 use tracing::span::{Attributes, Id, Record as SpanRecord};
-use tracing::subscriber::{DefaultGuard, Interest};
-use tracing::{Event, Level, Metadata, Subscriber};
+use tracing::subscriber::{DefaultGuard, Interest, NoSubscriber};
+use tracing::{Dispatch, Event, Level, Metadata, Subscriber};
 
 /// One log record: its level, message and fields (each field as it would print).
 #[derive(Debug, Clone)]
@@ -65,6 +65,13 @@ pub fn capture() -> (Capture, DefaultGuard) {
 /// [`capture`], running `probe` on each record as it is emitted — on the emitting thread, inside
 /// the logging call, so it sees the state the code logged under.
 pub fn capture_with(probe: impl Fn(&Record) + Send + Sync + 'static) -> (Capture, DefaultGuard) {
+    // tracing-core decides a callsite's interest from the CURRENT thread's subscriber alone while
+    // a single dispatcher is registered (`Dispatchers::has_just_one`), so a callsite another
+    // test's thread hits first, with no subscriber, would be cached as never — and this capture
+    // would miss it. A second registered dispatcher, for the life of the process, makes it ask
+    // every registered subscriber, this capture's included.
+    static ASK_EVERY_SUBSCRIBER: OnceLock<Dispatch> = OnceLock::new();
+    ASK_EVERY_SUBSCRIBER.get_or_init(|| Dispatch::new(NoSubscriber::default()));
     let records = Arc::new(Mutex::new(Vec::new()));
     let collector = Collector {
         records: records.clone(),

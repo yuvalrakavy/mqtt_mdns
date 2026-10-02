@@ -167,6 +167,11 @@ throwaway realm, so a shared broker is safe.
   service, never a wait on itself.
 - A broker outage is an INFO per reconnect attempt, one WARN (`external_failure`) once it has
   lasted 30 s, and an INFO (`external_recovered`, with `down_for_ms`) when the proxy reconnects.
+- Nothing the proxy queued is lost to a dropped connection. rumqttc 0.25 would drop every
+  request still queued and every publish in flight when its connection drops (its next
+  connection is a clean start); the pump keeps them and hands them to the next connection — the
+  last retained publish per topic, and every other request. A publish the broker took just before
+  the drop may arrive twice; MQTT's QoS 1 allows that.
 - A proxy's graceful shutdown publishes `Active=false` and disconnects, waiting until the broker
   closes on the DISCONNECT (so it has taken `Active=false`), all within 2 s; it leaves its
   retained catalog in place: a proxy bounce must not make every service "disappear" realm-wide.

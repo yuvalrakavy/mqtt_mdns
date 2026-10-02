@@ -260,6 +260,123 @@ async fn a_collision_standing_when_the_connection_drops_does_not_stop_the_event_
     );
 }
 
+/// rumqttc 0.25's clean-up after a failed poll moves every in-flight publish, and every request
+/// still queued in its channel, to its `pending` queue — and its next connection clears `pending`,
+/// since a clean start has no session to resume. So whatever the proxy had asked for when its
+/// connection dropped was dropped with it: catalog entries and clears silently missing from the
+/// retained catalog, for good (the service publishes an entry only when it changes). The pump
+/// keeps them, and hands them to the next connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_was_queued_when_the_connection_dropped_is_sent_on_the_next() {
+    const QUEUED: usize = 6;
+    let broker = FakeBroker::start_with_receive_max(2).await;
+    let relay = Relay::start(broker.address()).await;
+    let mut options = MqttOptions::new("replay", "127.0.0.1", relay.port);
+    options.set_keep_alive(Duration::from_secs(5));
+    let (client, events) = AsyncClient::new(options, 10);
+    let (_pump, mut incoming) = Pump::start(events, OnError::Retry);
+    let connected = timeout(Duration::from_secs(10), incoming.recv()).await;
+    assert!(
+        matches!(connected, Ok(Some(PumpEvent::Connected))),
+        "the pump never connected"
+    );
+
+    // Two publishes go in flight, their acks held; the rest wait in the request channel.
+    broker.hold_acks();
+    let topics: Vec<String> = (0..QUEUED).map(|i| format!("NoHang/replay/{i}")).collect();
+    for topic in &topics {
+        client
+            .try_publish(topic.clone(), QoS::AtLeastOnce, true, "x")
+            .expect("queue a publish");
+    }
+    let held = broker
+        .wait_until(Duration::from_secs(5), |b| b.held_acks() == 2)
+        .await;
+    assert!(held, "the broker is not holding two acks");
+
+    relay.cut();
+    let reconnected = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(PumpEvent::Connected) | None = incoming.recv().await {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(reconnected.is_ok(), "the pump never reconnected");
+    broker.release_acks();
+
+    // Each queued publish arrives after the reconnect; the two in flight at the drop arrive again.
+    let arrived = |b: &FakeBroker| {
+        topics
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| b.received_on(t).len() >= if *i < 2 { 2 } else { 1 })
+            .count()
+    };
+    broker
+        .wait_until(Duration::from_secs(10), |b| arrived(b) == QUEUED)
+        .await;
+    let missing: Vec<&String> = topics
+        .iter()
+        .enumerate()
+        .filter(|(i, t)| broker.received_on(t).len() < if *i < 2 { 2 } else { 1 })
+        .map(|(_, t)| t)
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "{} of the {QUEUED} publishes queued or in flight when the connection dropped were never sent on the \
+         next one: {missing:?}",
+        missing.len()
+    );
+}
+
+/// What a pump keeps for the next connection holds the last retained publish per topic and
+/// every other request, in order: a flapping broker cannot grow it past the proxy's state.
+#[test]
+fn the_replay_keeps_the_last_retained_publish_per_topic() {
+    use rumqttc::v5::mqttbytes::v5::{Filter, Subscribe};
+    let publish = |topic: &str, payload: &str, retain: bool| {
+        let mut p = Publish::new(topic, QoS::AtLeastOnce, payload.to_string(), None);
+        p.retain = retain;
+        Request::Publish(p)
+    };
+    let mut requests: VecDeque<Request> = [
+        publish("A", "1", true),
+        publish("E", "removed", false),
+        publish("A", "2", true),
+        Request::Subscribe(Subscribe::new(Filter::new("S", QoS::AtLeastOnce), None)),
+        publish("B", "1", true),
+        publish("E", "removed", false),
+    ]
+    .into_iter()
+    .collect();
+    coalesce_retained(&mut requests);
+    let kept: Vec<String> = requests
+        .iter()
+        .map(|r| match r {
+            Request::Publish(p) => format!(
+                "{}={}{}",
+                String::from_utf8_lossy(&p.topic),
+                String::from_utf8_lossy(&p.payload),
+                if p.retain { "" } else { " (event)" }
+            ),
+            Request::Subscribe(s) => format!("subscribe {}", s.filters[0].path),
+            other => format!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            "E=removed (event)",
+            "A=2",
+            "subscribe S",
+            "B=1",
+            "E=removed (event)"
+        ]
+    );
+}
+
 /// Wait until `log` holds at least `n` records that `count` picks, or `within` passes.
 async fn wait_for_records(
     log: &crate::test_log::Capture,
