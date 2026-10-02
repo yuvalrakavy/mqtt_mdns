@@ -22,13 +22,14 @@ async fn main() {
         opt cleanup:Option<String>, desc: "Maintenance: clear a retired proxy id's retained entries, then exit";
     }.parse_or_exit();
 
+    // Keep the guard for all of main: dropping it shuts down tracing-init's OpenTelemetry providers
+    // (guard.rs), so spans and OTLP logs would stop right after startup.
     let logging = tracing_init::TracingInit::builder("mqtt_mdns")
         .log_to_file(true)
         .log_to_gelf_server(true)
         .file_prefix("mdns")
         .file_path("logs")
         .init()
-        .map(|t| format!("{t}"))
         .unwrap();
     println!("Logging: {logging}");
     println!("{}", get_version());
