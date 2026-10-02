@@ -590,12 +590,24 @@ guard       = "stop_signals_first"
 [[control]]
 name        = "the_logging_start_is_not_preemptible"
 file        = "src/main.rs"
-anchor      = '''        started = tokio::task::spawn_blocking(start_logging) => started,'''
-replacement = '''        started = async { Ok::<_, tokio::task::JoinError>(start_logging()) } => started, // CONTROL'''
+anchor      = '''        started = tokio::time::timeout(LOGGING_START, tokio::task::spawn_blocking(start_logging)) => started,'''
+replacement = '''        started = async { Ok::<_, tokio::time::error::Elapsed>(Ok::<_, tokio::task::JoinError>(start_logging())) } => started, // CONTROL'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_stop_while_the_startup_is_stuck"]
 expect_text = "the proxy was still running 10 s after SIGTERM"
 guard       = "logging_start_preemptible"
+
+# The logging's start unbounded: a log file stuck in the filesystem holds the proxy's start for
+# good (F1).
+[[control]]
+name        = "the_logging_start_is_unbounded"
+file        = "src/main.rs"
+anchor      = '''        started = tokio::time::timeout(LOGGING_START, tokio::task::spawn_blocking(start_logging)) => started,'''
+replacement = '''        started = async { Ok::<_, tokio::time::error::Elapsed>(tokio::task::spawn_blocking(start_logging).await) } => started, // CONTROL'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup", "--", "a_log_file_stuck_in_the_filesystem"]
+expect_text = "the proxy was still running 30 s after it started"
+guard       = "logging_start_bounded"
 
 # The runtime dropped, as `#[tokio::main]` did (F1): its drop waits for the thread stuck in the
 # filesystem, for good.

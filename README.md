@@ -124,7 +124,8 @@ so whatever starts the proxy must set its working directory to (or below) the di
 `logging.toml` — launchd's `WorkingDirectory`, systemd's `WorkingDirectory=` — or set
 `LOG_CONFIG`. Logging never stops the proxy: a destination that cannot start (an unwritable
 `logs/`, an unresolvable log host) is skipped whatever `logging.toml` says, and if logging cannot
-start at all the proxy runs without it. Outgoing publishes carry a W3C `traceparent` MQTT v5
+start at all — or has not started within 10 s, its file or its log host stuck — the proxy runs
+without it (a line on stderr says so). Outgoing publishes carry a W3C `traceparent` MQTT v5
 user-property when a trace is active.
 
 ## Building and testing

@@ -24,6 +24,9 @@ use tracing_init::TracingGuard;
 /// How long the runtime's end waits for its threads. A thread still in a synchronous call past it
 /// — a name lookup, a stalled filesystem — is left behind, and the process exits without it.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
+/// How long the logging may take to start (it reads its configuration, opens its file and
+/// resolves its log host, all synchronous) before the proxy goes on without it.
+const LOGGING_START: Duration = Duration::from_secs(10);
 
 /// What the command line asks for.
 struct Options {
@@ -107,28 +110,38 @@ async fn proxy(
     stop: &mut StopSignals,
     unavailable: Vec<(&'static str, std::io::Error)>,
 ) -> (ExitCode, Option<TracingGuard>) {
-    // Starting the logging reads its configuration and opens its file: the filesystem, which can
-    // stall (a hung mount). It runs on a blocking thread, so that a stop preempts it; a thread
-    // stuck there is left to the runtime's bounded end.
+    // Starting the logging reads its configuration, opens its file and resolves its log host: the
+    // filesystem and a name lookup, which can stall (a hung mount, a resolver that does not
+    // answer). It runs on a blocking thread, so that a stop preempts it, under a bound past which
+    // the proxy goes on without a log — logging never stops the proxy. A thread stuck there is
+    // left to the runtime's bounded end; should it finish later, its subscriber starts then, and
+    // its guard is dropped, which stops the OpenTelemetry export.
     // WAIT: logging-start
     let started = tokio::select! {
-        started = tokio::task::spawn_blocking(start_logging) => started,
+        started = tokio::time::timeout(LOGGING_START, tokio::task::spawn_blocking(start_logging)) => started,
         signal = stop.requested() => {
             println!("Stop requested ({signal}) while the logging was starting");
             return (ExitCode::SUCCESS, None);
         }
     };
     let logging = match started {
-        Ok(Ok(guard)) => {
+        Ok(Ok(Ok(guard))) => {
             println!("Logging: {guard}");
             Some(guard)
+        }
+        Ok(Ok(Err(e))) => {
+            eprintln!("Logging did not start, running without it: {e}");
+            None
         }
         Ok(Err(e)) => {
             eprintln!("Logging did not start, running without it: {e}");
             None
         }
-        Err(e) => {
-            eprintln!("Logging did not start, running without it: {e}");
+        Err(_) => {
+            eprintln!(
+                "Logging did not start within {} s (a stalled filesystem or name lookup?); running without it",
+                LOGGING_START.as_secs()
+            );
             None
         }
     };

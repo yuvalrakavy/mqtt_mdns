@@ -222,3 +222,41 @@ fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its
         output.status
     );
 }
+
+/// The same stalled log file with no stop at all (fleet class F1: the filesystem work under a
+/// bound): logging never stops the proxy, so a start that has not finished within its bound is
+/// given up, and the proxy goes on without a log — here as far as the interface it is given, which
+/// does not exist, so it exits 2 there, before any MQTT or mDNS.
+#[test]
+fn a_log_file_stuck_in_the_filesystem_does_not_stop_the_proxy() {
+    let scratch = Scratch::new("stalled-log-file-no-stop");
+    let cwd = scratch.path.join("cwd");
+    let logs = cwd.join("logs");
+    std::fs::create_dir_all(&logs).expect("create the log directory");
+    for days in [0, 1] {
+        mkfifo(&logs.join(format!("mdns.{}.log", utc_date(days))));
+    }
+    let gelf = UdpSocket::bind("127.0.0.1:0").expect("bind a local GELF sink");
+    let config = scratch.path.join("logging.toml");
+    let toml = format!(
+        "[logging]\ndestination = \"+g\"\n\n[logging.gelf]\naddress = \"{}\"\n",
+        gelf.local_addr().expect("the GELF sink's address")
+    );
+    std::fs::write(&config, toml).expect("write the logging configuration");
+
+    let output = proxy(
+        &["127.0.0.1:1", "--interface", "nohang-no-such-interface"],
+        &cwd,
+        &config,
+    )
+    .output_within(Duration::from_secs(30))
+    .expect("the proxy was still running 30 s after it started — a log file stuck in the filesystem stopped it");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.code() == Some(2)
+            && stderr.contains("Logging did not start within")
+            && stderr.contains("Interface selection failed"),
+        "the proxy did not go on without its log past the logging's bound ({}): {stderr}",
+        output.status
+    );
+}
