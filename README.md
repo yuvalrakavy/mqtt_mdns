@@ -165,8 +165,11 @@ throwaway realm, so a shared broker is safe.
   forwards what arrives on an unbounded queue (a WARN past 1000 unread). rumqttc's request
   channel drains only while the loop is polled, so a full channel is back-pressure on the
   service, never a wait on itself.
-- A broker outage is an INFO per reconnect attempt, one WARN (`external_failure`) once it has
-  lasted 30 s, and an INFO (`external_recovered`, with `down_for_ms`) when the proxy reconnects.
+- A broker outage is an INFO at its first failed reconnect attempt (the later ones are DEBUG,
+  counted), one WARN (`external_failure`) once it has lasted 30 s, and an INFO
+  (`external_recovered`, with `down_for_ms` and `attempts`) when the proxy reconnects. A broker
+  that accepts each connection and drops it at once is never that WARN: every CONNACK ends the
+  outage, so each drop is an INFO and each reconnect another.
 - Nothing the proxy queued is lost to a dropped connection. rumqttc 0.25 would drop every
   request still queued and every publish in flight when its connection drops (its next
   connection is a clean start); the pump keeps them and hands them to the next connection — the

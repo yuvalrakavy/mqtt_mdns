@@ -398,10 +398,11 @@ async fn wait_for_records(
 }
 
 /// A broker outage as the proxy's pump sees it (Store logging policy: an external outage is an
-/// INFO per attempt, one WARN per episode past a threshold, and an INFO with its duration on
-/// recovery). A few seconds' outage is no WARN at all, however many attempts fail; the recovery
-/// says how long it lasted. Current-thread runtime: the pump's task logs on this thread, into the
-/// capture.
+/// INFO when it starts, one WARN per episode past a threshold, and an INFO with its duration on
+/// recovery; no per-attempt chatter at INFO). A few seconds' outage is no WARN at all, however
+/// many attempts fail; only its first failed attempt is an INFO, the rest DEBUG; the recovery says
+/// how long it lasted and how many attempts it took. Current-thread runtime: the pump's task logs
+/// on this thread, into the capture.
 #[tokio::test]
 async fn a_short_broker_outage_is_info_and_its_recovery_says_how_long() {
     let (log, _capture) = crate::test_log::capture();
@@ -442,18 +443,34 @@ async fn a_short_broker_outage_is_info_and_its_recovery_says_how_long() {
         .first()
         .and_then(|r| r.field("down_for_ms"))
         .and_then(|ms| ms.parse::<u64>().ok());
+    let counted = recovered.first().and_then(|r| r.field("attempts"));
     assert!(
-        attempts >= 3 && warns.is_empty() && recovered.len() == 1 && down_for_ms.is_some_and(|ms| ms >= 1000),
+        attempts >= 3
+            && warns.is_empty()
+            && recovered.len() == 1
+            && down_for_ms.is_some_and(|ms| ms >= 1000)
+            && counted == Some(attempts.to_string().as_str()),
         "a few seconds' outage ({attempts} failed attempts) logged {} WARN(s) and {} recovery record(s), down_for_ms \
-         {down_for_ms:?}: {records:?}",
+         {down_for_ms:?}, attempts {counted:?}: {records:?}",
         warns.len(),
         recovered.len()
     );
+    let at_info: Vec<_> = records
+        .iter()
+        .filter(|r| failed(r) && r.level == tracing::Level::INFO)
+        .collect();
+    assert!(
+        at_info.len() == 1 && at_info[0].field("attempt") == Some("1"),
+        "the outage logged {} of its {attempts} failed attempts at INFO — only its first should be, the rest \
+         DEBUG: {at_info:?}",
+        at_info.len()
+    );
 }
 
-/// Outages long enough to warn about, on the outage's own clock: each is ONE WARN, at its first
-/// failed attempt past `OUTAGE_WARN_AFTER`, however many attempts follow; its recovery is an
-/// INFO with how long it lasted; and the next outage is judged afresh.
+/// Outages long enough to warn about, on the outage's own clock: each is one INFO at its first
+/// failed attempt, ONE WARN at its first failed attempt past `OUTAGE_WARN_AFTER`, and every other
+/// attempt DEBUG, however many follow; its recovery is an INFO with how long it lasted and how many
+/// attempts it took; and the next outage is judged afresh.
 #[test]
 fn an_outage_warns_once_past_its_threshold_and_recovers_with_its_duration() {
     let (log, _capture) = crate::test_log::capture();
@@ -491,14 +508,35 @@ fn an_outage_warns_once_past_its_threshold_and_recovers_with_its_duration() {
     let recovered: Vec<_> = log
         .of_kind("external_recovered")
         .iter()
-        .map(|r| r.field("down_for_ms").unwrap_or("?").to_string())
+        .map(|r| {
+            format!(
+                "{} ms, {} attempts",
+                r.field("down_for_ms").unwrap_or("?"),
+                r.field("attempts").unwrap_or("?")
+            )
+        })
         .collect();
-    assert_eq!(recovered, ["121000", "41000"], "the recoveries' durations");
+    assert_eq!(
+        recovered,
+        ["121000 ms, 121 attempts", "41000 ms, 41 attempts"],
+        "the recoveries' durations and attempt counts"
+    );
     let attempts = log.of_kind("mqtt_connection_error");
+    let at_info: Vec<_> = attempts
+        .iter()
+        .filter(|r| r.level == tracing::Level::INFO)
+        .map(|r| r.field("attempt").unwrap_or("?"))
+        .collect();
+    let at_debug = attempts
+        .iter()
+        .filter(|r| r.level == tracing::Level::DEBUG)
+        .count();
     assert!(
-        attempts.len() == 160 && attempts.iter().all(|r| r.level == tracing::Level::INFO),
-        "{} of the 162 failed attempts were logged as INFO attempts (the other two are the WARNs)",
-        attempts.len()
+        at_info == ["1", "1"] && at_debug == 158,
+        "of 162 failed attempts in two outages, {} were logged at INFO (attempts {:?}…) and {at_debug} at DEBUG — \
+         one INFO per outage, its first, and the other 158 at DEBUG (two are the WARNs) were expected",
+        at_info.len(),
+        &at_info[..at_info.len().min(5)]
     );
 }
 

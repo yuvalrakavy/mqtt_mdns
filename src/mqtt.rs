@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::time::{timeout, timeout_at, Instant};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::error::{Error, Result};
 use crate::topics;
@@ -49,9 +49,9 @@ pub enum PumpEvent {
 /// What a pump does when its connection fails.
 #[derive(Clone, Copy)]
 pub enum OnError {
-    /// Log the failed attempt (an INFO; one WARN per outage, past
-    /// [`OUTAGE_WARN_AFTER`]), wait [`RETRY`], and poll again, which
-    /// reconnects: the proxy's own connection.
+    /// Log the failed attempt (an INFO at an outage's first, DEBUG after; one
+    /// WARN per outage, past [`OUTAGE_WARN_AFTER`]), wait [`RETRY`], and poll
+    /// again, which reconnects: the proxy's own connection.
     Retry,
     /// Hand the owner [`PumpEvent::Ended`] and stop: the short-lived
     /// maintenance connections.
@@ -141,9 +141,12 @@ impl Backlog {
 const OUTAGE_WARN_AFTER: Duration = Duration::from_secs(30);
 
 /// The broker's reachability across reconnects. The proxy's pump keeps one for its whole life, so
-/// an outage is judged whole, however many attempts it takes (Store logging policy: an INFO per
-/// failed attempt, ONE WARN once the outage passes `OUTAGE_WARN_AFTER`, and an INFO with its
-/// duration on recovery).
+/// an outage is judged whole, however many attempts it takes (Store logging policy): an INFO at
+/// its first failed attempt, the later ones DEBUG and counted (no per-attempt chatter at INFO),
+/// ONE WARN once the outage passes `OUTAGE_WARN_AFTER`, and an INFO with its duration and attempt
+/// count on recovery. A broker that accepts each connection and drops it at once ends the outage
+/// at every CONNACK, so it is never the WARN: each drop starts a new outage (an INFO) and each
+/// CONNACK ends it (an INFO).
 #[derive(Default)]
 struct Outage {
     /// When the outage's first attempt failed; `None` while the broker is reachable.
@@ -167,13 +170,21 @@ impl Outage {
                 error = %error,
                 "MQTT broker unreachable; still retrying"
             );
-        } else {
+        } else if self.attempts == 1 {
             info!(
                 kind = "mqtt_connection_error",
                 attempt = self.attempts,
                 down_for_ms,
                 error = %error,
                 "MQTT connection failed; retrying"
+            );
+        } else {
+            debug!(
+                kind = "mqtt_connection_error",
+                attempt = self.attempts,
+                down_for_ms,
+                error = %error,
+                "MQTT connection failed again; retrying"
             );
         }
     }

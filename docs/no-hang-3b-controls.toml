@@ -152,7 +152,7 @@ guard       = "backlog_closed_at_the_connections_end"
 name        = "a_failed_attempt_is_a_warn"
 file        = "src/mqtt.rs"
 anchor      = '''        } else {
-            info!(
+            debug!(
                 kind = "mqtt_connection_error",'''
 replacement = '''        } else {
             warn!(
@@ -160,7 +160,22 @@ replacement = '''        } else {
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_short_broker_outage_is_info"]
 expect_text = "a few seconds' outage"
-guard       = "outage_attempt_is_info"
+guard       = "outage_attempt_is_not_a_warn"
+
+# Every failed attempt an INFO, as before (the per-attempt chatter the logging policy forbids).
+[[control]]
+name        = "every_attempt_is_an_info"
+file        = "src/mqtt.rs"
+anchor      = '''        } else {
+            debug!(
+                kind = "mqtt_connection_error",'''
+replacement = '''        } else {
+            info!(
+                kind = "mqtt_connection_error",'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_short_broker_outage_is_info", "an_outage_warns_once_past_its_threshold"]
+expect_text = "only its first should be, the rest"
+guard       = "outage_later_attempts_are_debug"
 
 # The outage's WARN is not latched: every attempt past the threshold WARNs.
 [[control]]
