@@ -162,14 +162,21 @@ fn mkfifo(path: &Path) {
     assert!(made.success(), "mkfifo {} failed", path.display());
 }
 
+/// How soon the proxy must end after a stop while its logging is still starting: its runtime's
+/// end waits 1 s for the thread stuck in the filesystem, and gives it up.
+const STOP_BOUND: Duration = Duration::from_secs(3);
+
 /// A stop while the startup is stuck in the filesystem (fleet classes F1 and F3). The file log is
-/// a FIFO with no reader, so opening it — part of starting the logging, which comes first — never
-/// returns, as on a stalled mount. SIGTERM must still end the proxy, by its own stop path, within
-/// its bound. Two things make that so: the stop signals are handled from the first thing `main`
-/// does, before the logging configuration is read (unhandled, SIGTERM simply killed the process);
-/// and the runtime's end is bounded (`shutdown_timeout`), since the thread stuck in the open never
-/// returns, and dropping a runtime waits for every such thread. The proxy is given an interface
-/// that does not exist, so whatever happens it never reaches mDNS; it never reaches MQTT either.
+/// a FIFO with no reader, so opening it — part of starting the logging, which comes first — does
+/// not return; tracing-init gives the open up after 5 s, and SIGTERM comes well before that. The
+/// proxy must end by its own stop path, taken while the logging is still starting, within
+/// `STOP_BOUND` — not once the stuck start returns. That takes three things: the stop signals
+/// handled from the first thing `main` does, before the logging configuration is read (unhandled,
+/// SIGTERM killed the process); the logging's start preempted by the stop (started on the main
+/// thread, it held the stop until tracing-init's bound, and the proxy then went on); and the
+/// runtime's end bounded (`shutdown_timeout`: a dropped runtime waits for the stuck thread). The
+/// proxy is given an interface that does not exist, so whatever happens it never reaches mDNS; it
+/// never reaches MQTT either.
 #[test]
 fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its_bound() {
     let scratch = Scratch::new("stalled-log-file");
@@ -193,6 +200,9 @@ fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its
         &cwd,
         &config,
     );
+    // A second in: well past the handlers' registration, even on a loaded host, and well before
+    // tracing-init gives the open up — so a proxy whose end waited for the stuck start ends at
+    // least 4 s after the signal, against `STOP_BOUND`'s 3.
     std::thread::sleep(Duration::from_secs(1));
     let pid = proxy.running_pid().unwrap_or_else(|| {
         panic!(
@@ -205,27 +215,39 @@ fn a_stop_while_the_startup_is_stuck_in_the_filesystem_ends_the_proxy_within_its
         .status()
         .expect("run kill");
     assert!(sent.success(), "kill could not signal the proxy");
+    let signalled = Instant::now();
 
     let output = proxy
-        .output_within(Duration::from_secs(10))
-        .expect("the proxy was still running 10 s after SIGTERM — a startup stuck in the filesystem held its stop");
+        .output_within(Duration::from_secs(20))
+        .expect("the proxy was still running 20 s after SIGTERM — a startup stuck in the filesystem held its stop");
+    let took = signalled.elapsed();
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        !stdout.lines().any(|l| l.starts_with("Logging: ")),
-        "the logging started, so the startup never stuck on the log file and this test proves nothing: {stdout}"
+        output.status.code().is_some(),
+        "the proxy was killed by SIGTERM ({}): its stop handlers were not registered before its logging started",
+        output.status
     );
     assert!(
-        output.status.code() == Some(0) && stdout.contains("Stop requested (SIGTERM)"),
-        "the proxy did not end by its own stop path ({}) — killed by the signal, its stop handlers were not \
-         registered before its logging started: {stdout}{stderr}",
+        output.status.code() == Some(0)
+            && stdout.contains("Stop requested (SIGTERM) while the logging was starting"),
+        "the proxy did not take the stop while its logging was starting ({}) — the stop waited for the logging's \
+         start: {stdout}{stderr}",
         output.status
+    );
+    assert!(
+        took < STOP_BOUND,
+        "the proxy ended {} ms after SIGTERM, past its {} ms bound — its end waited for the thread stuck in the \
+         filesystem",
+        took.as_millis(),
+        STOP_BOUND.as_millis()
     );
 }
 
-/// The same stalled log file with no stop at all (fleet class F1: the filesystem work under a
-/// bound): logging never stops the proxy, so a start that has not finished within its bound is
-/// given up, and the proxy goes on without a log — here as far as the interface it is given, which
+/// The same stalled log file with no stop at all: logging never stops the proxy. tracing-init
+/// gives the file's open up after 5 s and skips the file — its own bound, the one at work here
+/// (the proxy's own, `LOGGING_START`, is past it: it catches what tracing-init does not bound, and
+/// is tested in-process) — and the proxy goes on: here as far as the interface it is given, which
 /// does not exist, so it exits 2 there, before any MQTT or mDNS.
 #[test]
 fn a_log_file_stuck_in_the_filesystem_does_not_stop_the_proxy() {
@@ -251,12 +273,14 @@ fn a_log_file_stuck_in_the_filesystem_does_not_stop_the_proxy() {
     )
     .output_within(Duration::from_secs(30))
     .expect("the proxy was still running 30 s after it started — a log file stuck in the filesystem stopped it");
+    let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    let summary = stdout.lines().find(|l| l.starts_with("Logging: "));
     assert!(
         output.status.code() == Some(2)
-            && stderr.contains("Logging did not start within")
+            && summary.is_some_and(|s| s.contains("file(SKIPPED") && s.contains("gelf("))
             && stderr.contains("Interface selection failed"),
-        "the proxy did not go on without its log past the logging's bound ({}): {stderr}",
+        "the proxy did not go on, logging without the stuck file ({}; summary {summary:?}): {stderr}",
         output.status
     );
 }

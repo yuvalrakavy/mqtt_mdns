@@ -57,8 +57,9 @@ fn a_publish() -> PumpEvent {
 }
 
 /// The backlog's flag lock is held to read or set one timestamp, and nothing else waits under
-/// it (`mqtt-backlog-lock`): its WARN and INFO are logged once the lock is released, since a log
-/// destination may block (tracing-init's file and console writers are synchronous).
+/// it (`mqtt-backlog-lock`): its WARN and INFO are logged once the lock is released, so that
+/// nothing a subscriber does runs under it (tracing-init's destinations no longer block, but the
+/// lock does not rely on that).
 #[tokio::test]
 async fn the_backlog_logs_nothing_while_it_holds_its_lock() {
     let backlog = Arc::new(Backlog::default());

@@ -119,7 +119,7 @@ impl Backlog {
     }
 
     /// Raise the high-water flag: `true` if it was down. The lock is held for that alone and
-    /// released before the caller logs, since a log destination may block.
+    /// released before the caller logs: nothing a subscriber does runs under it.
     fn raise(&self) -> bool {
         // WAIT: mqtt-backlog-lock
         let mut high = self.high_since.lock().unwrap_or_else(|p| p.into_inner());

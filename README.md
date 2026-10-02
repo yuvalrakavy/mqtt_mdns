@@ -113,8 +113,9 @@ SIGINT (Ctrl-C) or SIGTERM (how systemd and launchd stop a service) shuts the pr
 gracefully: mDNS goodbyes, `Active=false`, and the DISCONNECT, within 2 s. Both are handled from
 the first thing the proxy does, before it reads any configuration: a stop during the startup (the
 logging starting, `--cleanup`, the duplicate-id guard) ends it at once. The process's end is
-bounded too: a thread still in a synchronous call — a broker host name being resolved, a log file
-on a stalled mount — is left behind after 1 s (`shutdown_timeout`, a WARN), not waited for.
+bounded too: a thread still in a synchronous call — a broker host name being resolved, the
+logging's start on a stalled mount — is left behind after 1 s (`shutdown_timeout`, a WARN), not
+waited for.
 
 Logging and tracing follow the fleet policy (Store's `docs/guides/logging-policy.md`): a file log
 in `logs/` under the working directory, plus GELF and OTLP to logmon as `logging.toml` says.
@@ -123,9 +124,13 @@ in `logs/` under the working directory, plus GELF and OTLP to logmon as `logging
 so whatever starts the proxy must set its working directory to (or below) the directory holding
 `logging.toml` — launchd's `WorkingDirectory`, systemd's `WorkingDirectory=` — or set
 `LOG_CONFIG`. Logging never stops the proxy: a destination that cannot start (an unwritable
-`logs/`, an unresolvable log host) is skipped whatever `logging.toml` says, and if logging cannot
-start at all — or has not started within 10 s, its file or its log host stuck — the proxy runs
-without it (a line on stderr says so). Outgoing publishes carry a W3C `traceparent` MQTT v5
+`logs/`, an unresolvable log host), or has not started within 5 s (its file or its log host stuck),
+is skipped whatever `logging.toml` says — tracing-init's own bound — and if logging cannot start
+at all, or has not started within 15 s (`logging.toml` itself on a stalled mount, which
+tracing-init reads without a bound), the proxy runs without it (a line on stderr says so). Once
+running, the console, file and GELF destinations never block the proxy: tracing-init writes them
+through lossy buffers, and a destination that stalls costs lines (a WARN `log_lines_dropped`),
+not threads. Outgoing publishes carry a W3C `traceparent` MQTT v5
 user-property when a trace is active.
 
 ## Building and testing
@@ -195,9 +200,6 @@ Known limits, not done here:
   it; the retained clear it accompanies is not.
 - A broker restored from an older persistence snapshot can bring back an entry the proxy has
   cleared since; only the startup sweep reconciles that, at the proxy's next start.
-- tracing-init's file and console writers are synchronous: a log destination that stalls (a full
-  pipe, a hung mount) stalls every thread that logs, the stop path included. That is
-  tracing-init's to fix; the proxy bounds what it can around it.
 
 This replaces the original Go `mdnsProxy` (TCP/XML protocol). Full design history and contract
 rationale: `docs/superpowers/specs/2026-06-12-mqtt-mdns-bridge-design.md` in the Store repo.

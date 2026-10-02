@@ -24,9 +24,11 @@ use tracing_init::TracingGuard;
 /// How long the runtime's end waits for its threads. A thread still in a synchronous call past it
 /// — a name lookup, a stalled filesystem — is left behind, and the process exits without it.
 const RUNTIME_SHUTDOWN: Duration = Duration::from_secs(1);
-/// How long the logging may take to start (it reads its configuration, opens its file and
-/// resolves its log host, all synchronous) before the proxy goes on without it.
-const LOGGING_START: Duration = Duration::from_secs(10);
+/// How long the logging may take to start before the proxy goes on without it. tracing-init
+/// bounds its own destinations' starts (opening the log file, resolving the GELF host: 5 s each,
+/// then the destination is skipped), so this is past their sum: it catches what tracing-init does
+/// synchronously and without a bound — finding and reading `logging.toml`, on a stalled mount.
+const LOGGING_START: Duration = Duration::from_secs(15);
 
 /// What the command line asks for.
 struct Options {
@@ -43,8 +45,8 @@ fn main() -> ExitCode {
     // The runtime is built here rather than by `#[tokio::main]`, whose end drops it: dropping a
     // runtime waits, without limit, for every thread still in a synchronous call — a broker host
     // name being resolved (tokio resolves on a blocking thread, which rumqttc's connect timeout
-    // abandons but cannot end), a log file on a stalled mount — and so would defeat every bound
-    // the shutdown keeps. `main` ends it with `shutdown_timeout` (fleet class F1).
+    // abandons but cannot end), the logging's start on a stalled mount — and so would defeat
+    // every bound the shutdown keeps. `main` ends it with `shutdown_timeout` (fleet class F1).
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -82,8 +84,9 @@ fn main() -> ExitCode {
     // WAIT: proxy-run
     let (code, logging) = runtime.block_on(proxy(options, &mut stop, unavailable));
     end_runtime(runtime);
-    // Last: dropping the guard shuts down tracing-init's OpenTelemetry providers (guard.rs),
-    // flushing what they hold within 1 s each — what the runtime's end logged included.
+    // Last: dropping the guard flushes tracing-init's destinations and shuts down its
+    // OpenTelemetry providers, bounded by tracing-init (about 4 s) — what the runtime's end
+    // logged included.
     drop(logging);
     code
 }
@@ -112,37 +115,31 @@ async fn proxy(
 ) -> (ExitCode, Option<TracingGuard>) {
     // Starting the logging reads its configuration, opens its file and resolves its log host: the
     // filesystem and a name lookup, which can stall (a hung mount, a resolver that does not
-    // answer). It runs on a blocking thread, so that a stop preempts it, under a bound past which
-    // the proxy goes on without a log — logging never stops the proxy. A thread stuck there is
-    // left to the runtime's bounded end; should it finish later, its subscriber starts then, and
-    // its guard is dropped, which stops the OpenTelemetry export.
-    // WAIT: logging-start
-    let started = tokio::select! {
-        started = tokio::time::timeout(LOGGING_START, tokio::task::spawn_blocking(start_logging)) => started,
-        signal = stop.requested() => {
-            println!("Stop requested ({signal}) while the logging was starting");
-            return (ExitCode::SUCCESS, None);
-        }
-    };
-    let logging = match started {
-        Ok(Ok(Ok(guard))) => {
+    // answer). tracing-init bounds the destinations' starts itself; the whole start runs on a
+    // blocking thread, so that a stop preempts it, under a bound past which the proxy goes on
+    // without a log — logging never stops the proxy. A thread stuck there is left to the
+    // runtime's bounded end; should it finish later, its subscriber starts then, and its guard is
+    // dropped, which stops the OpenTelemetry export.
+    // WAIT: stop-signal
+    let logging = match start_within(start_logging, LOGGING_START, stop.requested()).await {
+        Started::Done(Ok(guard)) => {
             println!("Logging: {guard}");
             Some(guard)
         }
-        Ok(Ok(Err(e))) => {
+        Started::Done(Err(e)) => {
             eprintln!("Logging did not start, running without it: {e}");
             None
         }
-        Ok(Err(e)) => {
-            eprintln!("Logging did not start, running without it: {e}");
-            None
-        }
-        Err(_) => {
+        Started::TimedOut => {
             eprintln!(
-                "Logging did not start within {} s (a stalled filesystem or name lookup?); running without it",
+                "Logging did not start within {} s (a stalled filesystem?); running without it",
                 LOGGING_START.as_secs()
             );
             None
+        }
+        Started::Stopped(signal) => {
+            println!("Stop requested ({signal}) while the logging was starting");
+            return (ExitCode::SUCCESS, None);
         }
     };
     for (signal, error) in unavailable {
@@ -161,8 +158,37 @@ async fn proxy(
     (code, logging)
 }
 
+/// How a synchronous start, run by [`start_within`], ended.
+enum Started<T> {
+    /// It returned.
+    Done(Result<T, String>),
+    /// It had not returned within its bound; its thread is left behind.
+    TimedOut,
+    /// A stop signal came first.
+    Stopped(&'static str),
+}
+
+/// Run `start` — synchronous, and able to stall in the filesystem — on a blocking thread, giving
+/// it up past `bound` or when `stop` fires first.
+async fn start_within<T: Send + 'static>(
+    start: impl FnOnce() -> Result<T, String> + Send + 'static,
+    bound: Duration,
+    stop: impl std::future::Future<Output = &'static str>,
+) -> Started<T> {
+    // WAIT: logging-start
+    tokio::select! {
+        started = tokio::time::timeout(bound, tokio::task::spawn_blocking(start)) => match started {
+            Ok(Ok(result)) => Started::Done(result),
+            Ok(Err(e)) => Started::Done(Err(e.to_string())),
+            Err(_) => Started::TimedOut,
+        },
+        signal = stop => Started::Stopped(signal),
+    }
+}
+
 /// Logging never stops the proxy: a destination that cannot start (an unwritable `logs/`, an
-/// unresolvable GELF host) is skipped whatever a `logging.toml` says, and an init error leaves the
+/// unresolvable GELF host, either stuck past tracing-init's 5 s) is skipped whatever a
+/// `logging.toml` says, and an init error leaves the
 /// proxy running without a log. The guard lives for the rest of the process: dropping it shuts
 /// down tracing-init's OpenTelemetry providers (guard.rs), so spans and OTLP logs would stop.
 fn start_logging() -> Result<TracingGuard, String> {
@@ -330,7 +356,33 @@ pub mod built_info {
 mod tests {
     use std::time::Duration;
 
-    use super::StopSignals;
+    use super::{start_within, Started, StopSignals};
+
+    /// A logging start stuck in a synchronous call — tracing-init reads `logging.toml` without a
+    /// bound, so a stalled mount holds it for good — is given up past its bound, and the proxy
+    /// goes on without a log: logging never stops the proxy (fleet class F1). (The process tests
+    /// cannot stall that read: a FIFO is not a file to tracing-init, and the stalls they can make,
+    /// at the log file, tracing-init now bounds itself.)
+    #[tokio::test]
+    async fn a_logging_start_stuck_in_a_synchronous_call_is_given_up_past_its_bound() {
+        let (release, stuck) = std::sync::mpsc::channel::<()>();
+        let start = move || -> Result<(), String> {
+            let _ = stuck.recv();
+            Ok(())
+        };
+        let started = tokio::time::timeout(
+            Duration::from_secs(5),
+            start_within(start, Duration::from_millis(200), std::future::pending()),
+        )
+        .await;
+        // The stuck start returns, so this test's runtime does not wait on it at its end.
+        drop(release);
+        assert!(
+            matches!(started, Ok(Started::TimedOut)),
+            "a logging start stuck in a synchronous call was not given up within 5 s, past its 200 ms bound — \
+             logging stopped the proxy"
+        );
+    }
 
     fn signal_self(signal: &str) {
         let sent = std::process::Command::new("kill")
