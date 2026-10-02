@@ -1,7 +1,7 @@
 # Negative controls for mqtt_mdns's no-hang 3b change (Store no-hang §14). Run from Store with
 #     python3 scripts/negative-control.py --root ../Home/mqtt_mdns-3b ../Home/mqtt_mdns-3b/docs/no-hang-3b-controls.toml
-# Each cargo row names `--bin mqtt_mdns`: the crate's other test target, tests/fabric.rs, talks to
-# a real broker at localhost:1883 and is never run by a control.
+# Each cargo row names its test target: the crate's other one, tests/fabric.rs, talks to a real
+# broker at localhost:1883 and is never run by a control.
 # (Each saturation test's own control is its failing-first run against the old code: the sweep
 # 0 of 200 clears, the cleanup 0 of 100, both shutdowns and the cleanup's bound never ending.)
 
@@ -80,30 +80,154 @@ guard       = "collision_cleared_on_error"
 [[control]]
 name        = "the_backlog_never_raises_its_warn"
 file        = "src/mqtt.rs"
-anchor      = '''            if high.is_none() {
-                *high = Some(std::time::Instant::now());'''
-replacement = '''            if false {
-                *high = Some(std::time::Instant::now());'''
+anchor      = '''        if high.is_some() {
+            return false;
+        }'''
+replacement = '''        if true {
+            return false;
+        }'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_backlog_past_high_water"]
 expect_text = "not flagged at the high-water mark"
 guard       = "backlog_high_water"
 
+# The backlog's WARN logged with its flag lock held, as before the fix (`mqtt-backlog-lock`).
+[[control]]
+name        = "the_backlog_logs_under_its_lock"
+file        = "src/mqtt.rs"
+anchor      = '''        if depth >= HIGH_WATER && self.raise() {
+            warn!(
+                kind = "mqtt_backlog_high",
+                depth, "MQTT messages are arriving faster than the proxy handles them"
+            );
+        }'''
+replacement = '''        if depth >= HIGH_WATER {
+            // CONTROL: the WARN logged with the flag lock held.
+            let mut high = self.high_since.lock().unwrap_or_else(|p| p.into_inner());
+            if high.is_none() {
+                *high = Some(std::time::Instant::now());
+                warn!(kind = "mqtt_backlog_high", depth, "MQTT messages are arriving faster than the proxy handles them");
+            }
+        }'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "the_backlog_logs_nothing_while_it_holds_its_lock"]
+expect_text = "records were logged while it held its lock"
+guard       = "backlog_logs_after_its_lock"
+
+# The connection's end discards its unread publishes silently again, leaving a standing episode open.
+[[control]]
+name        = "the_connections_end_is_silent"
+file        = "src/mqtt.rs"
+anchor      = '''        self.backlog.ended(discarded);'''
+replacement = '''        let _ = discarded; // CONTROL: nothing counted, no episode closed'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "unread_publishes_at_the_connections_end"]
+expect_text = "the episode was not closed with their count"
+guard       = "backlog_closed_at_the_connections_end"
+
+# A failed reconnect attempt is a WARN again (the WARN per attempt the logging policy forbids).
+[[control]]
+name        = "a_failed_attempt_is_a_warn"
+file        = "src/mqtt.rs"
+anchor      = '''        } else {
+            info!(
+                kind = "mqtt_connection_error",'''
+replacement = '''        } else {
+            warn!(
+                kind = "mqtt_connection_error",'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_short_broker_outage_is_info"]
+expect_text = "a few seconds' outage"
+guard       = "outage_attempt_is_info"
+
+# The outage's WARN is not latched: every attempt past the threshold WARNs.
+[[control]]
+name        = "the_outage_warn_is_not_latched"
+file        = "src/mqtt.rs"
+anchor      = '''        if !self.warned && down_for >= OUTAGE_WARN_AFTER {'''
+replacement = '''        if down_for >= OUTAGE_WARN_AFTER {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "an_outage_warns_once_past_its_threshold"]
+expect_text = "two outages past the 30 s threshold logged"
+guard       = "outage_warns_once"
+
+# The outage state does not outlive the attempt (a fresh tracker per failure, as a per-session
+# counter would be): the recovery is never logged, and the threshold never reached.
+[[control]]
+name        = "the_outage_state_dies_with_the_attempt"
+file        = "src/mqtt.rs"
+anchor      = '''                            outage.failed(&e, std::time::Instant::now());'''
+replacement = '''                            Outage::default().failed(&e, std::time::Instant::now()); // CONTROL'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_short_broker_outage_is_info"]
+expect_text = "and 0 recovery record(s)"
+guard       = "outage_outlives_sessions"
+
+# SIGTERM unhandled, as before the fix: the signal ends the (test) process on the spot.
+[[control]]
+name        = "sigterm_is_not_handled"
+file        = "src/main.rs"
+anchor      = '''    let mut sigterm = match signal(SignalKind::terminate()) {'''
+replacement = '''    let mut sigterm = match Err::<tokio::signal::unix::Signal, _>(std::io::Error::other("CONTROL")) {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigterm_starts_the_shutdown"]
+expect_text = "SIGTERM: termination signal"
+guard       = "sigterm_handled"
+
+# SIGTERM caught but never awaited: it would be swallowed, and the shutdown never start.
+[[control]]
+name        = "sigterm_is_swallowed"
+file        = "src/main.rs"
+anchor      = '''        Some(()) = async { sigterm.as_mut()?.recv().await } => {'''
+replacement = '''        Some(()) = async { sigterm.as_mut()?; None::<()> } => {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "sigterm_starts_the_shutdown"]
+expect_text = "SIGTERM did not start the shutdown within 5 s"
+guard       = "sigterm_starts_the_shutdown"
+
+# `on_destination_error` no longer pinned in code: a logging.toml saying "fail" makes one failing
+# destination take every other down with it.
+[[control]]
+name        = "a_destination_error_is_not_skipped"
+file        = "src/main.rs"
+anchor      = '''        .on_destination_error(OnDestinationError::Skip)
+'''
+replacement = '''        .on_destination_error(OnDestinationError::Fail) // CONTROL
+'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "startup"]
+expect_text = "the file destination failing stopped the others"
+guard       = "destination_errors_skipped"
+
 [[control]]
 name        = "a_wait_loses_its_tag"
 file        = "src/mqtt.rs"
-anchor      = '''        let event = self.rx.recv().await; // WAIT: mqtt-pump-queue'''
+anchor      = '''        // WAIT: mqtt-pump-queue
+        let event = self.rx.recv().await;'''
 replacement = '''        let event = self.rx.recv().await;'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "wait_registry"]
 expect_text = "is an untagged wait"
 guard       = "registry_wired"
 
+# A tag rustfmt has moved into the block it opened: it no longer covers the wait (C-1).
+[[control]]
+name        = "a_tag_trails_the_brace"
+file        = "src/mqtt.rs"
+anchor      = '''        // WAIT: mqtt-pump-queue
+        match incoming.recv().await {'''
+replacement = '''        match incoming.recv().await {
+            // WAIT: mqtt-pump-queue'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "wait_registry"]
+expect_text = "is an untagged wait"
+guard       = "tags_above_the_statement"
+
 [[control]]
 name        = "the_colliding_subscribe_is_undeclared"
 file        = "docs/wait-registry.md"
-anchor      = '''wait-methods = publish, publish_with_properties, subscribe, unsubscribe, disconnect'''
-replacement = '''wait-methods = publish, publish_with_properties, unsubscribe, disconnect'''
+anchor      = '''wait-methods = publish, publish_with_properties, subscribe, unsubscribe, disconnect, poll'''
+replacement = '''wait-methods = publish, publish_with_properties, unsubscribe, disconnect, poll'''
 target      = "command"
 argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "wait_registry"]
 expect_text = "`.subscribe(..).await` on a receiver other than `self`"

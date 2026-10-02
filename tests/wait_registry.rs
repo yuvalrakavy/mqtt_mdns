@@ -2,5 +2,9 @@
 
 #[test]
 fn every_wait_is_registered() {
-    wait_lint::assert_registered(env!("CARGO_MANIFEST_DIR"), &["src"], "docs/wait-registry.md");
+    wait_lint::assert_registered(
+        env!("CARGO_MANIFEST_DIR"),
+        &["src"],
+        "docs/wait-registry.md",
+    );
 }

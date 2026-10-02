@@ -18,7 +18,8 @@ const TY: &str = "_nohang-test._tcp";
 
 static REALMS: AtomicU32 = AtomicU32::new(0);
 
-/// The loopback interface: the service's mDNS daemons serve nothing on the LAN.
+/// The loopback interface, the only one the service's mDNS daemons keep once started (they bind
+/// an OS-assigned port, so no mDNS reaches them either: `Mdns::isolated`).
 fn loopback() -> String {
     if_addrs::get_if_addrs()
         .expect("the host's interfaces")
@@ -31,18 +32,33 @@ fn loopback() -> String {
 /// A service on `broker`, in a realm of its own, with the request channel `main` gives it; and a
 /// second handle on that channel, for a test that fills it.
 fn service_on(broker: &FakeBroker) -> (Service, AsyncClient, EventLoop, String) {
-    let realm = format!("NoHang{}n{}", std::process::id(), REALMS.fetch_add(1, Ordering::SeqCst));
+    let realm = format!(
+        "NoHang{}n{}",
+        std::process::id(),
+        REALMS.fetch_add(1, Ordering::SeqCst)
+    );
     let options = crate::mqtt::proxy_options(&broker.address(), &realm, PROXY);
     let (client, eventloop) = AsyncClient::new(options, crate::mqtt::REQUEST_CHANNEL);
-    let mdns = Mdns::new(&loopback()).expect("mDNS on the loopback interface");
-    let service = Service::new(Config { realm: realm.clone(), proxy: PROXY.into() }, mdns, client.clone());
+    let mdns =
+        Mdns::isolated(&loopback()).expect("mDNS daemons, isolated, on the loopback interface");
+    let service = Service::new(
+        Config {
+            realm: realm.clone(),
+            proxy: PROXY.into(),
+        },
+        mdns,
+        client.clone(),
+    );
     (service, client, eventloop, realm)
 }
 
 /// Queue QoS 1 publishes on `client`'s request channel until it is full.
 fn fill_request_channel(client: &AsyncClient) {
     for _ in 0..10_000 {
-        if client.try_publish("NoHang/fill", QoS::AtLeastOnce, false, "x").is_err() {
+        if client
+            .try_publish("NoHang/fill", QoS::AtLeastOnce, false, "x")
+            .is_err()
+        {
             return;
         }
     }
@@ -55,7 +71,9 @@ fn fill_request_channel(client: &AsyncClient) {
 fn inherit(service: &mut Service, entries: usize, after: Duration) {
     let due = Instant::now() + after;
     for i in 0..entries {
-        service.inherited.insert((TY.to_string(), format!("inherited-{i}")), due);
+        service
+            .inherited
+            .insert((TY.to_string(), format!("inherited-{i}")), due);
     }
 }
 
@@ -75,14 +93,22 @@ async fn an_expiring_sweep_against_a_stalled_broker_completes_once_it_recovers()
     let event_prefix = format!("{realm}/Event/");
     let arrived = |b: &FakeBroker| {
         let received = b.received();
-        let clears = received.iter().filter(|m| m.topic.starts_with(&service_prefix) && m.payload.is_empty()).count();
-        let events = received.iter().filter(|m| m.topic.starts_with(&event_prefix)).count();
+        let clears = received
+            .iter()
+            .filter(|m| m.topic.starts_with(&service_prefix) && m.payload.is_empty())
+            .count();
+        let events = received
+            .iter()
+            .filter(|m| m.topic.starts_with(&event_prefix))
+            .count();
         (clears, events)
     };
 
     let run = service.run(eventloop, std::future::pending());
     let driver = async {
-        let subscribed = broker.wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10)).await;
+        let subscribed = broker
+            .wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10))
+            .await;
         assert!(subscribed, "the service never subscribed");
         broker.hold_acks();
         // Past the entries' due time: the tick's burst meets the held acks and fills the channel.
@@ -90,7 +116,10 @@ async fn an_expiring_sweep_against_a_stalled_broker_completes_once_it_recovers()
         // The broker goes on sending while the service is held (another proxy's liveness: the
         // service takes it and does nothing).
         for _ in 0..20 {
-            assert!(broker.send(&topics::active_topic(&realm, "another-proxy"), "true"), "the service is not connected");
+            assert!(
+                broker.send(&topics::active_topic(&realm, "another-proxy"), "true"),
+                "the service is not connected"
+            );
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
         broker.release_acks();
@@ -126,13 +155,17 @@ async fn shutdown_against_a_stalled_broker_ends_within_its_bound() {
     });
     tokio::pin!(run);
     let saturate = async {
-        let subscribed = broker.wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10)).await;
+        let subscribed = broker
+            .wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10))
+            .await;
         assert!(subscribed, "the service never subscribed");
         broker.hold_acks();
         // Two publishes go in flight and are held; rumqttc then takes no more requests, and the
         // channel fills behind them.
         fill_request_channel(&client);
-        let held = broker.wait_until(Duration::from_secs(5), |b| b.held_acks() == 2).await;
+        let held = broker
+            .wait_until(Duration::from_secs(5), |b| b.held_acks() == 2)
+            .await;
         assert!(held, "the broker is not holding two acks");
         fill_request_channel(&client);
     };
@@ -163,7 +196,9 @@ async fn shutdown_preempts_a_handler_held_by_a_stalled_broker() {
     });
     tokio::pin!(run);
     let hold = async {
-        let subscribed = broker.wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10)).await;
+        let subscribed = broker
+            .wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10))
+            .await;
         assert!(subscribed, "the service never subscribed");
         broker.hold_acks();
         // Past the entries' due time: the tick's handler is held on the full channel.
@@ -194,7 +229,9 @@ async fn shutdown_publishes_active_false() {
     });
     tokio::pin!(run);
     let connected = async {
-        let subscribed = broker.wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10)).await;
+        let subscribed = broker
+            .wait_for_subscription(&topics::service_filter(&realm), Duration::from_secs(10))
+            .await;
         assert!(subscribed, "the service never subscribed");
     };
     tokio::select! {
@@ -205,13 +242,22 @@ async fn shutdown_publishes_active_false() {
     let _ = stop.send(());
     let started = Instant::now();
     let ended = tokio::time::timeout(Duration::from_secs(10), &mut run).await;
-    assert!(matches!(ended, Ok(Ok(()))), "the shutdown did not end cleanly: {ended:?}");
+    assert!(
+        matches!(ended, Ok(Ok(()))),
+        "the shutdown did not end cleanly: {ended:?}"
+    );
     assert!(
         started.elapsed() < super::SHUTDOWN_FLUSH,
         "the shutdown took {:?} on a healthy broker — it never saw the broker take its DISCONNECT",
         started.elapsed()
     );
     let active = broker.received_on(&topics::active_topic(&realm, PROXY));
-    let last = active.last().map(|m| (String::from_utf8_lossy(&m.payload).into_owned(), m.retain));
-    assert_eq!(last, Some(("false".to_string(), true)), "the last Active publish was not a retained \"false\"");
+    let last = active
+        .last()
+        .map(|m| (String::from_utf8_lossy(&m.payload).into_owned(), m.retain));
+    assert_eq!(
+        last,
+        Some(("false".to_string(), true)),
+        "the last Active publish was not a retained \"false\""
+    );
 }

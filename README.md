@@ -109,25 +109,44 @@ mqtt_mdns 10.0.1.5 --proxy-id tlv        # production deployment
 mqtt_mdns 10.0.1.5 --cleanup 10.0.3.0-24 # retire an old id
 ```
 
-Logging/tracing follow the fleet policy via `logging.toml` next to the binary (GELF + OTLP to
-logmon; auto-discovered by `tracing-init`). Outgoing publishes carry a W3C `traceparent` MQTT v5
+SIGINT (Ctrl-C) or SIGTERM (how systemd and launchd stop a service) shuts the proxy down
+gracefully: mDNS goodbyes, `Active=false`, and the DISCONNECT, within 2 s.
+
+Logging and tracing follow the fleet policy (Store's `docs/guides/logging-policy.md`): a file log
+in `logs/` under the working directory, plus GELF and OTLP to logmon as `logging.toml` says.
+`tracing-init` finds `logging.toml` by searching upward from the process's **working directory**
+(not the binary's directory), or takes the path in `LOG_CONFIG`. This repo ships no service unit,
+so whatever starts the proxy must set its working directory to (or below) the directory holding
+`logging.toml` — launchd's `WorkingDirectory`, systemd's `WorkingDirectory=` — or set
+`LOG_CONFIG`. Logging never stops the proxy: a destination that cannot start (an unwritable
+`logs/`, an unresolvable log host) is skipped whatever `logging.toml` says, and if logging cannot
+start at all the proxy runs without it. Outgoing publishes carry a W3C `traceparent` MQTT v5
 user-property when a trace is active.
 
 ## Building and testing
 
 ```sh
 cargo build --release
-cargo test --bin mqtt_mdns       # unit and saturation tests: an in-process fake broker,
-                                 # mDNS on the loopback interface only
+cargo test --bin mqtt_mdns       # unit and saturation tests: an in-process fake broker on
+                                 # 127.0.0.1 (for mDNS, see below)
 cargo test --test wait_registry  # every wait tagged against docs/wait-registry.md
+cargo test --test startup        # the binary as a process: logging never stops it
 cargo test --test fabric   # integration: needs an MQTT broker at localhost:1883
                            # and real mDNS (multicast) on a local interface
 ```
 
 (A bare `cargo test` runs the fabric suite too.) The saturation tests hold the fake broker's acks
 so rumqttc's request channel fills, and check that the proxy, its shutdown and `--cleanup` still
-finish (Store's no-hang spec, §14). Every wait carries a `// WAIT: <row>` tag naming a row of
-`docs/wait-registry.md`; `docs/no-hang-3b-controls.toml` holds the negative controls for both.
+finish (Store's no-hang spec, §14). Every wait carries a `// WAIT: <row>` tag, on its own line
+above the statement, naming a row of `docs/wait-registry.md`; `docs/no-hang-3b-controls.toml`
+holds the negative controls.
+
+The unit tests' services start real `mdns-sd` daemons, and those are **not** loopback-only:
+`mdns-sd` binds the wildcard address and joins the mDNS multicast group on every interface as
+each daemon starts, and only then takes the `disable_interface` that leaves it loopback. The tests
+put the daemons on an OS-assigned port rather than 5353, so no mDNS datagram — the LAN's, or this
+host's own responders' — is addressed to them; and they register and browse nothing, so they send
+none. `tests/startup.rs` exits before any MQTT or mDNS.
 
 The integration suite spawns real proxy processes, a real mDNS peer (a second `mdns-sd`
 instance), and exercises the full contract: liveness LWT, interest→catalog round-trips, publish
@@ -146,6 +165,8 @@ throwaway realm, so a shared broker is safe.
   forwards what arrives on an unbounded queue (a WARN past 1000 unread). rumqttc's request
   channel drains only while the loop is polled, so a full channel is back-pressure on the
   service, never a wait on itself.
+- A broker outage is an INFO per reconnect attempt, one WARN (`external_failure`) once it has
+  lasted 30 s, and an INFO (`external_recovered`, with `down_for_ms`) when the proxy reconnects.
 - A proxy's graceful shutdown publishes `Active=false` and disconnects, waiting until the broker
   closes on the DISCONNECT (so it has taken `Active=false`), all within 2 s; it leaves its
   retained catalog in place: a proxy bounce must not make every service "disappear" realm-wide.

@@ -48,8 +48,9 @@ pub enum PumpEvent {
 /// What a pump does when its connection fails.
 #[derive(Clone, Copy)]
 pub enum OnError {
-    /// WARN, wait [`RETRY`], and poll again, which reconnects: the proxy's own
-    /// connection.
+    /// Log the failed attempt (an INFO; one WARN per outage, past
+    /// [`OUTAGE_WARN_AFTER`]), wait [`RETRY`], and poll again, which
+    /// reconnects: the proxy's own connection.
     Retry,
     /// Hand the owner [`PumpEvent::Ended`] and stop: the short-lived
     /// maintenance connections.
@@ -72,24 +73,120 @@ struct Backlog {
 impl Backlog {
     fn pushed(&self) {
         let depth = self.depth.fetch_add(1, Ordering::SeqCst) + 1;
-        if depth >= HIGH_WATER {
-            let mut high = self.high_since.lock().unwrap_or_else(|p| p.into_inner()); // WAIT: mqtt-backlog-lock
-            if high.is_none() {
-                *high = Some(std::time::Instant::now());
-                warn!(kind = "mqtt_backlog_high", depth, "MQTT messages are arriving faster than the proxy handles them");
-            }
+        if depth >= HIGH_WATER && self.raise() {
+            warn!(
+                kind = "mqtt_backlog_high",
+                depth, "MQTT messages are arriving faster than the proxy handles them"
+            );
         }
     }
 
     fn popped(&self) {
         let depth = self.depth.fetch_sub(1, Ordering::SeqCst) - 1;
         if depth <= LOW_WATER {
-            let mut high = self.high_since.lock().unwrap_or_else(|p| p.into_inner()); // WAIT: mqtt-backlog-lock
-            if let Some(since) = high.take() {
-                info!(kind = "mqtt_backlog_drained", depth, lasted_ms = since.elapsed().as_millis() as u64,
-                      "MQTT message backlog drained");
+            if let Some(since) = self.lower() {
+                info!(
+                    kind = "mqtt_backlog_drained",
+                    depth,
+                    lasted_ms = since.elapsed().as_millis() as u64,
+                    "MQTT message backlog drained"
+                );
             }
         }
+    }
+
+    /// The connection's end, with `discarded` publishes never read: they go with it, and a
+    /// standing high-water episode ends here.
+    fn ended(&self, discarded: usize) {
+        self.depth.store(0, Ordering::SeqCst);
+        match self.lower() {
+            Some(since) => info!(
+                kind = "mqtt_backlog_drained",
+                discarded,
+                lasted_ms = since.elapsed().as_millis() as u64,
+                "MQTT message backlog ended with its connection; unread messages discarded"
+            ),
+            None if discarded > 0 => info!(
+                kind = "mqtt_backlog_discarded",
+                discarded, "unread MQTT messages discarded with their connection"
+            ),
+            None => {}
+        }
+    }
+
+    /// Raise the high-water flag: `true` if it was down. The lock is held for that alone and
+    /// released before the caller logs, since a log destination may block.
+    fn raise(&self) -> bool {
+        // WAIT: mqtt-backlog-lock
+        let mut high = self.high_since.lock().unwrap_or_else(|p| p.into_inner());
+        if high.is_some() {
+            return false;
+        }
+        *high = Some(std::time::Instant::now());
+        true
+    }
+
+    /// Lower the high-water flag: since when it stood, if it did. Released before the caller logs.
+    fn lower(&self) -> Option<std::time::Instant> {
+        // WAIT: mqtt-backlog-lock
+        self.high_since
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+    }
+}
+
+/// How long the broker may stay unreachable before the outage is a WARN, once per outage.
+const OUTAGE_WARN_AFTER: Duration = Duration::from_secs(30);
+
+/// The broker's reachability across reconnects. The proxy's pump keeps one for its whole life, so
+/// an outage is judged whole, however many attempts it takes (Store logging policy: an INFO per
+/// failed attempt, ONE WARN once the outage passes `OUTAGE_WARN_AFTER`, and an INFO with its
+/// duration on recovery).
+#[derive(Default)]
+struct Outage {
+    /// When the outage's first attempt failed; `None` while the broker is reachable.
+    since: Option<std::time::Instant>,
+    attempts: u32,
+    warned: bool,
+}
+
+impl Outage {
+    fn failed(&mut self, error: &dyn std::fmt::Display, now: std::time::Instant) {
+        let since = *self.since.get_or_insert(now);
+        self.attempts += 1;
+        let down_for = now.duration_since(since);
+        let down_for_ms = down_for.as_millis() as u64;
+        if !self.warned && down_for >= OUTAGE_WARN_AFTER {
+            self.warned = true;
+            warn!(
+                kind = "external_failure",
+                down_for_ms,
+                attempts = self.attempts,
+                error = %error,
+                "MQTT broker unreachable; still retrying"
+            );
+        } else {
+            info!(
+                kind = "mqtt_connection_error",
+                attempt = self.attempts,
+                down_for_ms,
+                error = %error,
+                "MQTT connection failed; retrying"
+            );
+        }
+    }
+
+    fn connected(&mut self, now: std::time::Instant) {
+        if let Some(since) = self.since {
+            info!(
+                kind = "external_recovered",
+                down_for_ms = now.duration_since(since).as_millis() as u64,
+                attempts = self.attempts,
+                "MQTT broker reachable again"
+            );
+        }
+        *self = Outage::default();
     }
 }
 
@@ -116,11 +213,27 @@ pub struct Incoming {
 
 impl Incoming {
     pub async fn recv(&mut self) -> Option<PumpEvent> {
-        let event = self.rx.recv().await; // WAIT: mqtt-pump-queue
+        // WAIT: mqtt-pump-queue
+        let event = self.rx.recv().await;
         if matches!(event, Some(PumpEvent::Publish(_))) {
             self.backlog.popped();
         }
         event
+    }
+}
+
+/// The connection's end: what the owner never read goes with it, counted, and a standing
+/// high-water episode is closed (no-hang §14.6).
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        self.rx.close();
+        let mut discarded = 0;
+        while let Ok(event) = self.rx.try_recv() {
+            if matches!(event, PumpEvent::Publish(_)) {
+                discarded += 1;
+            }
+        }
+        self.backlog.ended(discarded);
     }
 }
 
@@ -133,9 +246,14 @@ impl Pump {
             // Set once rumqttc has written this client's DISCONNECT: the
             // connection's end is then the broker's answer, not a failure.
             let mut disconnecting = false;
+            let mut outage = Outage::default();
             loop {
-                let event = match events.poll().await { // WAIT: mqtt-poll
-                    Ok(Event::Incoming(Packet::ConnAck(_))) => PumpEvent::Connected,
+                // WAIT: mqtt-poll
+                let event = match events.poll().await {
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
+                        outage.connected(std::time::Instant::now());
+                        PumpEvent::Connected
+                    }
                     Ok(Event::Incoming(Packet::Publish(publish))) => {
                         pushed.pushed();
                         PumpEvent::Publish(publish)
@@ -159,7 +277,7 @@ impl Pump {
                             if let Some(publish) = events.state.collision.take() {
                                 events.pending.push_back(Request::Publish(publish));
                             }
-                            warn!(kind = "mqtt_connection_error", error = %e, "event loop error; retrying");
+                            outage.failed(&e, std::time::Instant::now());
                             tokio::time::sleep(RETRY).await;
                             continue;
                         }
@@ -185,7 +303,8 @@ pub async fn disconnect_flushed(client: &AsyncClient, incoming: &mut Incoming) -
         return false;
     }
     loop {
-        match incoming.recv().await { // WAIT: mqtt-pump-queue
+        // WAIT: mqtt-pump-queue
+        match incoming.recv().await {
             Some(PumpEvent::Disconnected) => return true,
             Some(PumpEvent::Ended(_)) | None => return false,
             Some(PumpEvent::Connected | PumpEvent::Publish(_)) => {}
@@ -252,20 +371,28 @@ async fn read_retained_active(broker: &str, realm: &str, proxy: &str) -> Result<
     let deadline = Instant::now() + PROBE_WINDOW;
     let mut result = None;
     loop {
-        match timeout_at(deadline, incoming.recv()).await { // WAIT: probe-window
+        // WAIT: probe-window
+        match timeout_at(deadline, incoming.recv()).await {
             Ok(Some(PumpEvent::Publish(p))) => {
                 if String::from_utf8_lossy(&p.topic) == topic {
                     result = Some(String::from_utf8_lossy(&p.payload).into_owned());
                     break;
                 }
             }
-            Ok(Some(PumpEvent::Ended(e))) => return Err(Error::Mqtt(format!("probe connection: {e}"))),
+            Ok(Some(PumpEvent::Ended(e))) => {
+                return Err(Error::Mqtt(format!("probe connection: {e}")))
+            }
             Ok(Some(_)) => {}
-            Ok(None) => return Err(Error::Mqtt("probe connection: the MQTT pump stopped".into())),
+            Ok(None) => {
+                return Err(Error::Mqtt(
+                    "probe connection: the MQTT pump stopped".into(),
+                ))
+            }
             Err(_) => break, // window elapsed with no retained value
         }
     }
-    let _ = timeout(PROBE_DISCONNECT, disconnect_flushed(&client, &mut incoming)).await; // WAIT: probe-disconnect
+    // WAIT: probe-disconnect
+    let _ = timeout(PROBE_DISCONNECT, disconnect_flushed(&client, &mut incoming)).await;
     Ok(result)
 }
 
@@ -312,7 +439,12 @@ async fn cleanup_within(broker: &str, realm: &str, old_id: &str, bound: Duration
 
 /// Collect the retired id's retained entries, clear each, and wait until the
 /// broker has taken every clear.
-async fn clear_retired(client: &AsyncClient, incoming: &mut Incoming, realm: &str, old_id: &str) -> Result<usize> {
+async fn clear_retired(
+    client: &AsyncClient,
+    incoming: &mut Incoming,
+    realm: &str,
+    old_id: &str,
+) -> Result<usize> {
     // WAIT: mqtt-request
     client
         .subscribe(topics::service_filter(realm), QoS::AtLeastOnce)
@@ -328,7 +460,8 @@ async fn clear_retired(client: &AsyncClient, incoming: &mut Incoming, realm: &st
     let mut to_clear: Vec<String> = Vec::new();
     let deadline = Instant::now() + CLEANUP_WINDOW;
     loop {
-        match timeout_at(deadline, incoming.recv()).await { // WAIT: cleanup-window
+        // WAIT: cleanup-window
+        match timeout_at(deadline, incoming.recv()).await {
             Ok(Some(PumpEvent::Publish(p))) => {
                 if p.payload.is_empty() {
                     continue;
@@ -343,9 +476,15 @@ async fn clear_retired(client: &AsyncClient, incoming: &mut Incoming, realm: &st
                     to_clear.push(topic);
                 }
             }
-            Ok(Some(PumpEvent::Ended(e))) => return Err(Error::Mqtt(format!("cleanup connection: {e}"))),
+            Ok(Some(PumpEvent::Ended(e))) => {
+                return Err(Error::Mqtt(format!("cleanup connection: {e}")))
+            }
             Ok(Some(_)) => {}
-            Ok(None) => return Err(Error::Mqtt("cleanup connection: the MQTT pump stopped".into())),
+            Ok(None) => {
+                return Err(Error::Mqtt(
+                    "cleanup connection: the MQTT pump stopped".into(),
+                ))
+            }
             Err(_) => break,
         }
     }
@@ -363,7 +502,9 @@ async fn clear_retired(client: &AsyncClient, incoming: &mut Incoming, realm: &st
     // The broker closes the connection on the DISCONNECT only after taking every
     // clear queued before it.
     if !disconnect_flushed(client, incoming).await {
-        return Err(Error::Mqtt("cleanup connection ended before the broker took every clear".into()));
+        return Err(Error::Mqtt(
+            "cleanup connection ended before the broker took every clear".into(),
+        ));
     }
     Ok(to_clear.len())
 }

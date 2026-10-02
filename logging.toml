@@ -1,7 +1,10 @@
 # Logging & tracing configuration for the mqtt_mdns proxy.
 #
-# Auto-discovered by tracing-init: searched upward from the process working
-# directory; deploy next to the binary.
+# Auto-discovered by tracing-init: searched upward from the process's WORKING
+# directory (not the binary's), or named by LOG_CONFIG. Start the proxy with
+# its working directory here or below (launchd WorkingDirectory, systemd
+# WorkingDirectory=), or set LOG_CONFIG to this file. The file log goes to
+# logs/ under the working directory.
 #
 # Fleet policy: ~/Documents/Projects/Store/docs/guides/logging-policy.md
 # (ERROR = code fix warranted; WARN = zero-at-idle, every WARN carries kind).
@@ -14,6 +17,8 @@ destination = "+g+o"
 # Telemetry must never prevent the proxy from starting: a destination that
 # fails to initialize (e.g. unresolvable GELF host) is skipped with a stderr
 # note + a SKIPPED entry in the startup summary, instead of failing init.
+# (The binary pins "skip" in code, so this line documents it; "fail" here has
+# no effect.)
 on_destination_error = "skip"
 
 [logging.gelf]

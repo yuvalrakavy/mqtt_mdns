@@ -161,8 +161,10 @@ impl Service {
     async fn on_connected(&mut self) {
         info!(kind = "mqtt_connected", proxy = %self.cfg.proxy, "connected to broker");
         publish_active(&self.client, &self.cfg.realm, &self.cfg.proxy, true).await;
-        self.subscribe(&topics::interest_filter(&self.cfg.realm)).await; // WAIT: mqtt-request
-        self.subscribe(&topics::publish_filter(&self.cfg.realm)).await; // WAIT: mqtt-request
+        // WAIT: mqtt-request
+        self.subscribe(&topics::interest_filter(&self.cfg.realm)).await;
+        // WAIT: mqtt-request
+        self.subscribe(&topics::publish_filter(&self.cfg.realm)).await;
         // Forget gate observations from the previous session: a retained gate
         // value CLEARED while we were away re-delivers nothing on re-subscribe,
         // and a stale falsified value would pin the gate OFF forever. Retained
@@ -173,11 +175,13 @@ impl Service {
         // request channel is back-pressure here, drained by the pump.
         let gate_topics: Vec<String> = self.gate_refs.keys().cloned().collect();
         for topic in gate_topics {
-            self.subscribe(&topic).await; // WAIT: mqtt-request
+            // WAIT: mqtt-request
+            self.subscribe(&topic).await;
         }
         if self.first_connect {
             self.first_connect = false;
-            self.subscribe(&topics::service_filter(&self.cfg.realm)).await; // WAIT: mqtt-request
+            // WAIT: mqtt-request
+            self.subscribe(&topics::service_filter(&self.cfg.realm)).await;
             self.sweep_until = Some(Instant::now() + SWEEP_WINDOW);
         }
         self.settle_until = Instant::now() + SETTLE;
@@ -263,7 +267,8 @@ impl Service {
                 let tx = self.mdns_tx.clone();
                 let ty_owned = ty.to_string();
                 let handle = tokio::spawn(async move {
-                    while let Ok(event) = receiver.recv_async().await { // WAIT: mdns-browse
+                    // WAIT: mdns-browse
+                    while let Ok(event) = receiver.recv_async().await {
                         // WAIT: mdns-forward
                         if tx.send(MdnsInput { ty: ty_owned.clone(), event }).await.is_err() {
                             break;
@@ -351,7 +356,8 @@ impl Service {
             let count = self.gate_refs.entry(gate.topic.clone()).or_insert(0);
             *count += 1;
             if *count == 1 {
-                self.subscribe(&gate.topic).await; // WAIT: mqtt-request
+                // WAIT: mqtt-request
+                self.subscribe(&gate.topic).await;
             }
         }
     }
@@ -599,7 +605,10 @@ impl Service {
         })
         .await;
         if !matches!(flushed, Ok(true)) {
-            warn!(kind = "active_flush_timeout", "Active=false not flushed before the deadline");
+            warn!(
+                kind = "active_flush_timeout",
+                "Active=false not flushed before the deadline"
+            );
         }
         self.mdns.shutdown();
     }

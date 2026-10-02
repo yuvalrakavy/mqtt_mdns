@@ -7,7 +7,7 @@
 //! interface (+ loopback, which mdns-sd enables by default and which keeps
 //! same-host proxy pairs testable).
 
-use mdns_sd::{IfKind, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo};
+use mdns_sd::{IfKind, Receiver, ServiceDaemon, ServiceEvent, ServiceInfo, MDNS_PORT};
 use std::collections::HashMap;
 use tracing::warn;
 
@@ -22,8 +22,21 @@ pub struct Mdns {
 
 impl Mdns {
     pub fn new(interface: &str) -> Result<Self> {
-        let registrar = daemon_on(interface)?;
-        let browser = daemon_on(interface)?;
+        Mdns::on_port(interface, MDNS_PORT)
+    }
+
+    /// Daemons that hear no mDNS at all, for the unit tests' services, which register and browse
+    /// nothing: on an OS-assigned port, to which no mDNS datagram — the LAN's or this host's — is
+    /// ever addressed. Not loopback-only: mdns-sd binds the wildcard address and joins the mDNS
+    /// group on every interface as its daemon starts, before `disable_interface` reaches it.
+    #[cfg(test)]
+    pub fn isolated(interface: &str) -> Result<Self> {
+        Mdns::on_port(interface, 0)
+    }
+
+    fn on_port(interface: &str, port: u16) -> Result<Self> {
+        let registrar = daemon_on(interface, port)?;
+        let browser = daemon_on(interface, port)?;
         Ok(Mdns { registrar, browser })
     }
 
@@ -78,9 +91,9 @@ impl Mdns {
     }
 }
 
-fn daemon_on(interface: &str) -> Result<ServiceDaemon> {
-    let daemon =
-        ServiceDaemon::new().map_err(|e| Error::Mdns(format!("creating daemon: {e}")))?;
+fn daemon_on(interface: &str, port: u16) -> Result<ServiceDaemon> {
+    let daemon = ServiceDaemon::new_with_port(port)
+        .map_err(|e| Error::Mdns(format!("creating daemon: {e}")))?;
     daemon
         .disable_interface(IfKind::All)
         .map_err(|e| Error::Mdns(format!("disable interfaces: {e}")))?;
