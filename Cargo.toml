@@ -30,3 +30,6 @@ rumqttc = { version = "0.25.1", default-features = false }
 mdns-sd = "0.20"
 serde_json = "1"
 if-addrs = "0.13"
+# The fleet's test tools, from the same repository as tracing-init (one revision for all three).
+wait-lint = { git = "http://github.com/yuvalrakavy/tracing-init.git" }
+mqtt-test-broker = { git = "http://github.com/yuvalrakavy/tracing-init.git" }

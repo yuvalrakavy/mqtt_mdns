@@ -81,10 +81,9 @@ async fn main() {
     info!(kind = "mdns_ready", proxy = %proxy_id, "mDNS daemons ready");
 
     let options = mqtt::proxy_options(&args.mqtt, &args.realm, &proxy_id);
-    // Generous request-channel capacity: client calls from within the service's
-    // own select loop are only safe while the channel never fills (the loop is
-    // the one draining it).
-    let (client, eventloop) = AsyncClient::new(options, 256);
+    // The service's pump polls the event loop in a task of its own, so a full
+    // request channel is back-pressure on the service, never a cycle.
+    let (client, eventloop) = AsyncClient::new(options, mqtt::REQUEST_CHANNEL);
     let service = service::Service::new(
         service::Config { realm: args.realm.clone(), proxy: proxy_id },
         mdns,
@@ -92,9 +91,10 @@ async fn main() {
     );
 
     let shutdown = async {
-        let _ = tokio::signal::ctrl_c().await;
+        let _ = tokio::signal::ctrl_c().await; // WAIT: ctrl-c
         info!(kind = "proxy_stop_requested", "ctrl-c received");
     };
+    // WAIT: service-run
     if let Err(e) = service.run(eventloop, shutdown).await {
         eprintln!("Service error: {e}");
         std::process::exit(1);

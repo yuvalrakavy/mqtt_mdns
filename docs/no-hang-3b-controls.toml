@@ -1,0 +1,98 @@
+# Negative controls for mqtt_mdns's no-hang 3b change (Store no-hang §14). Run from Store with
+#     python3 scripts/negative-control.py --root ../Home/mqtt_mdns-3b ../Home/mqtt_mdns-3b/docs/no-hang-3b-controls.toml
+# Each cargo row names `--bin mqtt_mdns`: the crate's other test target, tests/fabric.rs, talks to
+# a real broker at localhost:1883 and is never run by a control.
+# (Each saturation test's own control is its failing-first run against the old code: the sweep
+# 0 of 200 clears, the cleanup 0 of 100, both shutdowns and the cleanup's bound never ending.)
+
+[[control]]
+name        = "the_pump_waits_for_its_owner"
+file        = "src/mqtt.rs"
+anchor      = '''                if tx.send(event).is_err() || last {'''
+replacement = '''                // CONTROL: the pump waits for its owner to take what it forwarded (a one-slot queue).
+                while pushed.depth.load(Ordering::SeqCst) > 1 && !tx.is_closed() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                if tx.send(event).is_err() || last {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "an_expiring_sweep_against_a_stalled_broker"]
+expect_text = "the poller waited on its own request channel, directly or through the service"
+guard       = "pump_waits_on_nothing"
+
+[[control]]
+name        = "the_shutdown_queues_active_false_outside_its_bound"
+file        = "src/service.rs"
+anchor      = '''        let flushed = tokio::time::timeout(SHUTDOWN_FLUSH, async {
+            publish_active(client, realm, proxy, false).await;'''
+replacement = '''        publish_active(client, realm, proxy, false).await;
+        let flushed = tokio::time::timeout(SHUTDOWN_FLUSH, async {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "shutdown_against_a_stalled_broker"]
+expect_text = "the shutdown waited on a request channel nothing drains"
+guard       = "shutdown_bounded"
+
+[[control]]
+name        = "the_shutdown_flushes_with_nothing_polling"
+file        = "src/service.rs"
+anchor      = '''        self.shutdown(&mut incoming).await;
+        drop(pump);'''
+replacement = '''        drop(pump);
+        self.shutdown(&mut incoming).await;'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "shutdown_publishes_active_false"]
+expect_text = "the last Active publish was not a retained"
+guard       = "shutdown_polls_while_it_flushes"
+
+[[control]]
+name        = "the_cleanup_has_no_pump"
+file        = "src/mqtt.rs"
+anchor      = '''    // 65th clear waited on this 64-slot channel for good (no-hang §14.3).
+    let (_pump, mut incoming) = Pump::start(eventloop, OnError::End);'''
+replacement = '''    // 65th clear waited on this 64-slot channel for good (no-hang §14.3).
+    let (_, mut incoming) = Pump::start(eventloop, OnError::End);'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_cleanup_larger_than_its_channel"]
+expect_text = "nothing was polling its connection"
+guard       = "cleanup_polls_while_it_publishes"
+
+[[control]]
+name        = "the_cleanup_is_unbounded"
+file        = "src/mqtt.rs"
+anchor      = '''    match timeout(bound, clear_retired(&client, &mut incoming, realm, old_id)).await {'''
+replacement = '''    match Ok::<_, ()>(clear_retired(&client, &mut incoming, realm, old_id).await) {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_cleanup_against_a_broker_that_never_recovers"]
+expect_text = "the cleanup had not failed 5 s past its 5 s bound"
+guard       = "cleanup_bounded"
+
+[[control]]
+name        = "the_backlog_never_raises_its_warn"
+file        = "src/mqtt.rs"
+anchor      = '''            if high.is_none() {
+                *high = Some(std::time::Instant::now());'''
+replacement = '''            if false {
+                *high = Some(std::time::Instant::now());'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_backlog_past_high_water"]
+expect_text = "not flagged at the high-water mark"
+guard       = "backlog_high_water"
+
+[[control]]
+name        = "a_wait_loses_its_tag"
+file        = "src/mqtt.rs"
+anchor      = '''        let event = self.rx.recv().await; // WAIT: mqtt-pump-queue'''
+replacement = '''        let event = self.rx.recv().await;'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "wait_registry"]
+expect_text = "is an untagged wait"
+guard       = "registry_wired"
+
+[[control]]
+name        = "the_colliding_subscribe_is_undeclared"
+file        = "docs/wait-registry.md"
+anchor      = '''wait-methods = publish, publish_with_properties, subscribe, unsubscribe, disconnect'''
+replacement = '''wait-methods = publish, publish_with_properties, unsubscribe, disconnect'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--test", "wait_registry"]
+expect_text = "`.subscribe(..).await` on a receiver other than `self`"
+guard       = "collision_declared"

@@ -117,10 +117,17 @@ user-property when a trace is active.
 
 ```sh
 cargo build --release
-cargo test            # unit tests (no environment needed)
+cargo test --bin mqtt_mdns       # unit and saturation tests: an in-process fake broker,
+                                 # mDNS on the loopback interface only
+cargo test --test wait_registry  # every wait tagged against docs/wait-registry.md
 cargo test --test fabric   # integration: needs an MQTT broker at localhost:1883
                            # and real mDNS (multicast) on a local interface
 ```
+
+(A bare `cargo test` runs the fabric suite too.) The saturation tests hold the fake broker's acks
+so rumqttc's request channel fills, and check that the proxy, its shutdown and `--cleanup` still
+finish (Store's no-hang spec, §14). Every wait carries a `// WAIT: <row>` tag naming a row of
+`docs/wait-registry.md`; `docs/no-hang-3b-controls.toml` holds the negative controls for both.
 
 The integration suite spawns real proxy processes, a real mDNS peer (a second `mdns-sd`
 instance), and exercises the full contract: liveness LWT, interest→catalog round-trips, publish
@@ -135,7 +142,12 @@ throwaway realm, so a shared broker is safe.
 - Re-registering a fullname immediately after unregistering it makes RFC 6762 probing race the
   proxy's own goodbye (the service gets renamed `Name (2)`) — registrations within 2 s of an
   unregister are deferred briefly.
-- A proxy's graceful shutdown publishes `Active=false` (drained to broker-ack) but leaves its
+- Each MQTT connection's event loop is polled by a pump, a task that waits on nothing else and
+  forwards what arrives on an unbounded queue (a WARN past 1000 unread). rumqttc's request
+  channel drains only while the loop is polled, so a full channel is back-pressure on the
+  service, never a wait on itself.
+- A proxy's graceful shutdown publishes `Active=false` and disconnects, waiting until the broker
+  closes on the DISCONNECT (so it has taken `Active=false`), all within 2 s; it leaves its
   retained catalog in place: a proxy bounce must not make every service "disappear" realm-wide.
   Consumers gate on `Active`; the startup sweep reconciles stale entries.
 

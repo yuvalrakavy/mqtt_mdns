@@ -1,17 +1,189 @@
-//! MQTT plumbing: connection options, the duplicate-id startup guard (probe
-//! connection), and the `--cleanup` maintenance mode.
+//! MQTT plumbing: connection options, the pump that polls each connection's
+//! event loop, the duplicate-id startup guard (probe connection), and the
+//! `--cleanup` maintenance mode.
 
-use rumqttc::v5::mqttbytes::v5::{LastWill, Packet};
+use rumqttc::v5::mqttbytes::v5::{LastWill, Packet, Publish};
 use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::{AsyncClient, Event, MqttOptions};
+use rumqttc::v5::{AsyncClient, ConnectionError, Event, EventLoop, MqttOptions};
+use rumqttc::Outgoing;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::time::{timeout, Instant};
+use tokio::time::{timeout, timeout_at, Instant};
 use tracing::{info, warn};
 
 use crate::error::{Error, Result};
 use crate::topics;
 
 pub const KEEP_ALIVE: Duration = Duration::from_secs(5);
+/// The proxy connection's request channel. A full channel is back-pressure on
+/// the service, never a cycle: the pump drains it, and waits on nothing else.
+pub const REQUEST_CHANNEL: usize = 256;
+/// After a connection error, the proxy's pump waits this long before polling
+/// (and so reconnecting) again.
+const RETRY: Duration = Duration::from_secs(1);
+/// How long the duplicate-id probe listens for a retained `Active`.
+const PROBE_WINDOW: Duration = Duration::from_millis(1500);
+/// How long a probe waits for the broker to take its DISCONNECT.
+const PROBE_DISCONNECT: Duration = Duration::from_millis(500);
+/// How long `--cleanup` listens for the retired id's retained entries.
+const CLEANUP_WINDOW: Duration = Duration::from_secs(2);
+/// `--cleanup` as a whole: connect, collect, clear, and the broker taking every
+/// clear.
+const CLEANUP_BOUND: Duration = Duration::from_secs(30);
+
+/// What the pump hands its connection's owner.
+pub enum PumpEvent {
+    /// The broker accepted a connection (the first, or a reconnection).
+    Connected,
+    Publish(Publish),
+    /// The broker closed the connection on this client's DISCONNECT: it has
+    /// taken every request queued before it. The pump has stopped.
+    Disconnected,
+    /// The connection failed, and the pump (started with [`OnError::End`]) has
+    /// stopped.
+    Ended(String),
+}
+
+/// What a pump does when its connection fails.
+#[derive(Clone, Copy)]
+pub enum OnError {
+    /// WARN, wait [`RETRY`], and poll again, which reconnects: the proxy's own
+    /// connection.
+    Retry,
+    /// Hand the owner [`PumpEvent::Ended`] and stop: the short-lived
+    /// maintenance connections.
+    End,
+}
+
+/// A forward queue past this many unread publishes is a WARN, once; back under
+/// `LOW_WATER`, an INFO with how long it lasted. Nothing is dropped (Store
+/// no-hang §14.6, ruling 1).
+const HIGH_WATER: usize = 1000;
+const LOW_WATER: usize = 100;
+
+/// The forward queue's depth, and whether its high-water WARN is standing.
+#[derive(Default)]
+struct Backlog {
+    depth: AtomicUsize,
+    high_since: Mutex<Option<std::time::Instant>>,
+}
+
+impl Backlog {
+    fn pushed(&self) {
+        let depth = self.depth.fetch_add(1, Ordering::SeqCst) + 1;
+        if depth >= HIGH_WATER {
+            let mut high = self.high_since.lock().unwrap_or_else(|p| p.into_inner()); // WAIT: mqtt-backlog-lock
+            if high.is_none() {
+                *high = Some(std::time::Instant::now());
+                warn!(kind = "mqtt_backlog_high", depth, "MQTT messages are arriving faster than the proxy handles them");
+            }
+        }
+    }
+
+    fn popped(&self) {
+        let depth = self.depth.fetch_sub(1, Ordering::SeqCst) - 1;
+        if depth <= LOW_WATER {
+            let mut high = self.high_since.lock().unwrap_or_else(|p| p.into_inner()); // WAIT: mqtt-backlog-lock
+            if let Some(since) = high.take() {
+                info!(kind = "mqtt_backlog_drained", depth, lasted_ms = since.elapsed().as_millis() as u64,
+                      "MQTT message backlog drained");
+            }
+        }
+    }
+}
+
+/// Polls a connection's event loop in a task of its own (Store no-hang §14.3).
+/// rumqttc's request channel drains only while the event loop is polled, so the
+/// task that polls waits on nothing else — no publish, no subscribe, no bounded
+/// send — and forwards what arrives on an unbounded queue. Dropping it stops the
+/// task.
+pub struct Pump {
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Pump {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// The owner's end of the pump's queue.
+pub struct Incoming {
+    rx: tokio::sync::mpsc::UnboundedReceiver<PumpEvent>,
+    backlog: Arc<Backlog>,
+}
+
+impl Incoming {
+    pub async fn recv(&mut self) -> Option<PumpEvent> {
+        let event = self.rx.recv().await; // WAIT: mqtt-pump-queue
+        if matches!(event, Some(PumpEvent::Publish(_))) {
+            self.backlog.popped();
+        }
+        event
+    }
+}
+
+impl Pump {
+    pub fn start(mut events: EventLoop, on_error: OnError) -> (Pump, Incoming) {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let backlog = Arc::new(Backlog::default());
+        let pushed = backlog.clone();
+        let task = tokio::spawn(async move {
+            // Set once rumqttc has written this client's DISCONNECT: the
+            // connection's end is then the broker's answer, not a failure.
+            let mut disconnecting = false;
+            loop {
+                let event = match events.poll().await { // WAIT: mqtt-poll
+                    Ok(Event::Incoming(Packet::ConnAck(_))) => PumpEvent::Connected,
+                    Ok(Event::Incoming(Packet::Publish(publish))) => {
+                        pushed.pushed();
+                        PumpEvent::Publish(publish)
+                    }
+                    Ok(Event::Outgoing(Outgoing::Disconnect)) => {
+                        disconnecting = true;
+                        continue;
+                    }
+                    Ok(_) => continue,
+                    Err(_) if disconnecting => PumpEvent::Disconnected,
+                    // Every client handle is gone: nothing more can be asked of it.
+                    Err(ConnectionError::RequestsDone) => return,
+                    Err(e) => match on_error {
+                        OnError::End => PumpEvent::Ended(e.to_string()),
+                        OnError::Retry => {
+                            warn!(kind = "mqtt_connection_error", error = %e, "event loop error; retrying");
+                            tokio::time::sleep(RETRY).await;
+                            continue;
+                        }
+                    },
+                };
+                let last = matches!(event, PumpEvent::Disconnected | PumpEvent::Ended(_));
+                if tx.send(event).is_err() || last {
+                    return;
+                }
+            }
+        });
+        (Pump { task }, Incoming { rx, backlog })
+    }
+}
+
+/// Queue this client's DISCONNECT and wait until the broker closes the
+/// connection on it — it has then taken every request queued before it.
+/// `false` when the connection ended otherwise. Unbounded by itself (the network
+/// may never answer), so every caller bounds it.
+pub async fn disconnect_flushed(client: &AsyncClient, incoming: &mut Incoming) -> bool {
+    // WAIT: mqtt-request
+    if client.disconnect().await.is_err() {
+        return false;
+    }
+    loop {
+        match incoming.recv().await { // WAIT: mqtt-pump-queue
+            Some(PumpEvent::Disconnected) => return true,
+            Some(PumpEvent::Ended(_)) | None => return false,
+            Some(PumpEvent::Connected | PumpEvent::Publish(_)) => {}
+        }
+    }
+}
 
 pub fn broker_host_port(broker: &str) -> (String, u16) {
     if let Some((host, port)) = broker.rsplit_once(':') {
@@ -58,33 +230,34 @@ fn probe_options(broker: &str, realm: &str, proxy: &str, purpose: &str) -> MqttO
 /// connection. `None` = no retained value.
 async fn read_retained_active(broker: &str, realm: &str, proxy: &str) -> Result<Option<String>> {
     let options = probe_options(broker, realm, proxy, "probe");
-    let (client, mut eventloop) = AsyncClient::new(options, 16);
+    let (client, eventloop) = AsyncClient::new(options, 16);
+    // Polling first, in a task of its own: the probe's requests never wait on
+    // the task that drains them (no-hang §14.3).
+    let (_pump, mut incoming) = Pump::start(eventloop, OnError::End);
     let topic = topics::active_topic(realm, proxy);
+    // WAIT: mqtt-request
     client
         .subscribe(&topic, QoS::AtLeastOnce)
         .await
         .map_err(|e| Error::Mqtt(format!("probe subscribe: {e}")))?;
 
-    let deadline = Instant::now() + Duration::from_millis(1500);
+    let deadline = Instant::now() + PROBE_WINDOW;
     let mut result = None;
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match timeout(deadline - now, eventloop.poll()).await {
-            Ok(Ok(Event::Incoming(Packet::Publish(p)))) => {
+        match timeout_at(deadline, incoming.recv()).await { // WAIT: probe-window
+            Ok(Some(PumpEvent::Publish(p))) => {
                 if String::from_utf8_lossy(&p.topic) == topic {
                     result = Some(String::from_utf8_lossy(&p.payload).into_owned());
                     break;
                 }
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(Error::Mqtt(format!("probe connection: {e}"))),
+            Ok(Some(PumpEvent::Ended(e))) => return Err(Error::Mqtt(format!("probe connection: {e}"))),
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(Error::Mqtt("probe connection: the MQTT pump stopped".into())),
             Err(_) => break, // window elapsed with no retained value
         }
     }
-    let _ = client.disconnect().await;
+    let _ = timeout(PROBE_DISCONNECT, disconnect_flushed(&client, &mut incoming)).await; // WAIT: probe-disconnect
     Ok(result)
 }
 
@@ -108,12 +281,36 @@ pub async fn guard_duplicate_id(broker: &str, realm: &str, proxy: &str) -> Resul
 /// `--cleanup <old-id>`: clear the retired proxy id's retained `Service/` and
 /// `Active` entries. Returns the number of topics cleared.
 pub async fn cleanup(broker: &str, realm: &str, old_id: &str) -> Result<usize> {
+    cleanup_within(broker, realm, old_id, CLEANUP_BOUND).await
+}
+
+/// [`cleanup`], bounded as a whole by `bound`.
+async fn cleanup_within(broker: &str, realm: &str, old_id: &str, bound: Duration) -> Result<usize> {
     let options = probe_options(broker, realm, old_id, "cleanup");
-    let (client, mut eventloop) = AsyncClient::new(options, 64);
+    let (client, eventloop) = AsyncClient::new(options, 64);
+    // Polling first, in a task of its own, so the clears have an event loop
+    // draining them however many there are: published with nothing polling, the
+    // 65th clear waited on this 64-slot channel for good (no-hang §14.3).
+    let (_pump, mut incoming) = Pump::start(eventloop, OnError::End);
+    // WAIT: cleanup-bound
+    match timeout(bound, clear_retired(&client, &mut incoming, realm, old_id)).await {
+        Ok(cleared) => cleared,
+        Err(_) => Err(Error::Mqtt(format!(
+            "cleanup did not finish within {} s — is the broker stalled?",
+            bound.as_secs()
+        ))),
+    }
+}
+
+/// Collect the retired id's retained entries, clear each, and wait until the
+/// broker has taken every clear.
+async fn clear_retired(client: &AsyncClient, incoming: &mut Incoming, realm: &str, old_id: &str) -> Result<usize> {
+    // WAIT: mqtt-request
     client
         .subscribe(topics::service_filter(realm), QoS::AtLeastOnce)
         .await
         .map_err(|e| Error::Mqtt(format!("cleanup subscribe: {e}")))?;
+    // WAIT: mqtt-request
     client
         .subscribe(topics::active_topic(realm, old_id), QoS::AtLeastOnce)
         .await
@@ -121,14 +318,10 @@ pub async fn cleanup(broker: &str, realm: &str, old_id: &str) -> Result<usize> {
 
     // Collect retained topics belonging to the retired id.
     let mut to_clear: Vec<String> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(2);
+    let deadline = Instant::now() + CLEANUP_WINDOW;
     loop {
-        let now = Instant::now();
-        if now >= deadline {
-            break;
-        }
-        match timeout(deadline - now, eventloop.poll()).await {
-            Ok(Ok(Event::Incoming(Packet::Publish(p)))) => {
+        match timeout_at(deadline, incoming.recv()).await { // WAIT: cleanup-window
+            Ok(Some(PumpEvent::Publish(p))) => {
                 if p.payload.is_empty() {
                     continue;
                 }
@@ -142,29 +335,28 @@ pub async fn cleanup(broker: &str, realm: &str, old_id: &str) -> Result<usize> {
                     to_clear.push(topic);
                 }
             }
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => return Err(Error::Mqtt(format!("cleanup connection: {e}"))),
+            Ok(Some(PumpEvent::Ended(e))) => return Err(Error::Mqtt(format!("cleanup connection: {e}"))),
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(Error::Mqtt("cleanup connection: the MQTT pump stopped".into())),
             Err(_) => break,
         }
     }
 
+    // A full channel is back-pressure here: the pump drains it as the broker acks.
     for topic in &to_clear {
         info!(kind = "cleanup_clear", topic, "clearing retained entry");
+        // WAIT: mqtt-request
         client
             .publish(topic.clone(), QoS::AtLeastOnce, true, Vec::<u8>::new())
             .await
             .map_err(|e| Error::Mqtt(format!("cleanup publish: {e}")))?;
     }
 
-    // Drain acks so the publishes actually reach the broker before exit.
-    let drain_deadline = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < drain_deadline {
-        match timeout(drain_deadline - Instant::now(), eventloop.poll()).await {
-            Ok(Ok(_)) => {}
-            _ => break,
-        }
+    // The broker closes the connection on the DISCONNECT only after taking every
+    // clear queued before it.
+    if !disconnect_flushed(client, incoming).await {
+        return Err(Error::Mqtt("cleanup connection ended before the broker took every clear".into()));
     }
-    let _ = client.disconnect().await;
     Ok(to_clear.len())
 }
 
@@ -179,6 +371,7 @@ pub async fn publish_traced(
     if let Some(tp) = tracing_init::traceparent::current() {
         props.user_properties.push(("traceparent".into(), tp));
     }
+    // WAIT: mqtt-request
     client
         .publish_with_properties(topic, QoS::AtLeastOnce, retain, payload, props)
         .await
@@ -200,14 +393,4 @@ pub async fn publish_active(client: &AsyncClient, realm: &str, proxy: &str, up: 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn broker_parsing() {
-        assert_eq!(broker_host_port("localhost"), ("localhost".into(), 1883));
-        assert_eq!(broker_host_port("10.0.1.5:2883"), ("10.0.1.5".into(), 2883));
-        // Non-numeric suffix is part of the host (no port given).
-        assert_eq!(broker_host_port("host:name"), ("host:name".into(), 1883));
-    }
-}
+mod tests;

@@ -1,20 +1,21 @@
-//! The proxy service: one actor owning all state, fed by the MQTT event loop,
-//! the mDNS browse channels, and a periodic tick.
+//! The proxy service: one actor owning all state, fed by the MQTT pump (which
+//! polls the event loop in a task of its own), the mDNS browse channels, and a
+//! periodic tick.
 
 use mdns_sd::ServiceEvent;
-use rumqttc::v5::mqttbytes::v5::{Packet, Publish};
+use rumqttc::v5::mqttbytes::v5::Publish;
 use rumqttc::v5::mqttbytes::QoS;
-use rumqttc::v5::{AsyncClient, Event, EventLoop};
+use rumqttc::v5::{AsyncClient, EventLoop};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::gates::{is_advertised, GateValues};
 use crate::mdns::{instance_from_fullname, Mdns};
-use crate::mqtt::publish_active;
+use crate::mqtt::{disconnect_flushed, publish_active, Incoming, OnError, Pump, PumpEvent};
 use crate::payload::{PublishRequest, RemovalEvent, RemovalReason, ServiceEntry};
 use crate::topics::{self, encode_instance, Parsed};
 
@@ -35,6 +36,9 @@ const SWEEP_WINDOW: Duration = Duration::from_secs(20);
 /// grace of an unregister are deferred to the tick.
 const REREGISTER_GRACE: Duration = Duration::from_secs(2);
 const TICK: Duration = Duration::from_millis(500);
+/// Shutdown's flush as a whole: `Active=false`, the DISCONNECT, and the broker
+/// taking both.
+const SHUTDOWN_FLUSH: Duration = Duration::from_secs(2);
 
 pub struct Config {
     pub realm: String,
@@ -76,9 +80,6 @@ pub struct Service {
     /// Keyed by request Key (NOT fullname: reconstructing the DNS-escaped
     /// fullname for dotted names is error-prone).
     unregister_grace: HashMap<Key, Instant>,
-    /// After an eventloop error, delay the next poll without blocking the
-    /// other select arms.
-    poll_backoff: Option<Instant>,
 
     settle_until: Instant,
     settled: bool,
@@ -105,7 +106,6 @@ impl Service {
             pending_removals: HashMap::new(),
             inherited: HashMap::new(),
             unregister_grace: HashMap::new(),
-            poll_backoff: None,
             settle_until: Instant::now(),
             settled: false,
             sweep_until: None,
@@ -117,77 +117,67 @@ impl Service {
 
     pub async fn run(
         mut self,
-        mut eventloop: EventLoop,
+        eventloop: EventLoop,
         shutdown: impl std::future::Future<Output = ()>,
     ) -> Result<()> {
+        // The event loop is polled by a task of its own that waits on nothing
+        // else: the service's client calls wait on rumqttc's request channel,
+        // which only polling drains (no-hang §14.3).
+        let (pump, mut incoming) = Pump::start(eventloop, OnError::Retry);
+        // Shutdown preempts whatever the service is doing, a publish waiting on a
+        // stalled broker included, so that it is bounded as a whole.
+        // WAIT: service-select
+        let ended = tokio::select! {
+            ended = self.work(&mut incoming) => ended,
+            () = shutdown => Ok(()),
+        };
+        self.shutdown(&mut incoming).await;
+        drop(pump);
+        ended
+    }
+
+    /// What the pump forwards, the mDNS events and the tick, until the pump
+    /// stops — which it does not while the service holds its client.
+    async fn work(&mut self, incoming: &mut Incoming) -> Result<()> {
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        tokio::pin!(shutdown);
-
         loop {
-            // The backoff lives INSIDE the (cancellable) poll arm so an error
-            // retry never freezes the other arms.
-            let backoff = self.poll_backoff;
+            // WAIT: service-select
             tokio::select! {
-                event = async {
-                    if let Some(deadline) = backoff {
-                        tokio::time::sleep_until(deadline).await;
-                    }
-                    eventloop.poll().await
-                } => match event {
-                    Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                        self.poll_backoff = None;
-                        self.on_connected().await;
-                    }
-                    Ok(Event::Incoming(Packet::Publish(p))) => {
-                        self.poll_backoff = None;
-                        self.on_mqtt_publish(p).await;
-                    }
-                    Ok(_) => self.poll_backoff = None,
-                    Err(e) => {
-                        warn!(kind = "mqtt_connection_error", error = %e, "event loop error; retrying");
-                        self.poll_backoff = Some(Instant::now() + Duration::from_secs(1));
+                event = incoming.recv() => match event {
+                    Some(PumpEvent::Connected) => self.on_connected().await,
+                    Some(PumpEvent::Publish(p)) => self.on_mqtt_publish(p).await,
+                    // Only a DISCONNECT ends the proxy's pump, and only shutdown sends one.
+                    Some(PumpEvent::Disconnected | PumpEvent::Ended(_)) | None => {
+                        return Err(Error::Mqtt("the MQTT pump stopped".into()));
                     }
                 },
                 Some(input) = self.mdns_rx.recv() => self.on_mdns(input).await,
                 _ = tick.tick() => self.on_tick().await,
-                _ = &mut shutdown => break,
             }
         }
-
-        self.shutdown(&mut eventloop).await;
-        Ok(())
     }
 
     async fn on_connected(&mut self) {
         info!(kind = "mqtt_connected", proxy = %self.cfg.proxy, "connected to broker");
         publish_active(&self.client, &self.cfg.realm, &self.cfg.proxy, true).await;
-        self.subscribe(&topics::interest_filter(&self.cfg.realm)).await;
-        self.subscribe(&topics::publish_filter(&self.cfg.realm)).await;
+        self.subscribe(&topics::interest_filter(&self.cfg.realm)).await; // WAIT: mqtt-request
+        self.subscribe(&topics::publish_filter(&self.cfg.realm)).await; // WAIT: mqtt-request
         // Forget gate observations from the previous session: a retained gate
         // value CLEARED while we were away re-delivers nothing on re-subscribe,
         // and a stale falsified value would pin the gate OFF forever. Retained
         // values repopulate during the settle window; non-retained gates revert
         // to initial-ON (the documented agreement caveat).
         self.gate_values.clear();
-        // Bulk gate re-subscribes go through a detached task: awaiting many
-        // client calls INSIDE the poll arm would fill the request channel that
-        // only the (currently suspended) poll drains.
+        // The service is not the poller, so however many gates there are, a full
+        // request channel is back-pressure here, drained by the pump.
         let gate_topics: Vec<String> = self.gate_refs.keys().cloned().collect();
-        if !gate_topics.is_empty() {
-            let client = self.client.clone();
-            tokio::spawn(async move {
-                for topic in gate_topics {
-                    if let Err(e) = client.subscribe(&topic, QoS::AtLeastOnce).await {
-                        error!(kind = "mqtt_subscribe_failed", filter = %topic, error = %e,
-                               "gate resubscribe failed");
-                    }
-                }
-            });
+        for topic in gate_topics {
+            self.subscribe(&topic).await; // WAIT: mqtt-request
         }
         if self.first_connect {
             self.first_connect = false;
-            self.subscribe(&topics::service_filter(&self.cfg.realm)).await;
+            self.subscribe(&topics::service_filter(&self.cfg.realm)).await; // WAIT: mqtt-request
             self.sweep_until = Some(Instant::now() + SWEEP_WINDOW);
         }
         self.settle_until = Instant::now() + SETTLE;
@@ -195,6 +185,7 @@ impl Service {
     }
 
     async fn subscribe(&self, filter: &str) {
+        // WAIT: mqtt-request
         if let Err(e) = self.client.subscribe(filter, QoS::AtLeastOnce).await {
             error!(kind = "mqtt_subscribe_failed", filter, error = %e, "subscribe failed");
         }
@@ -272,7 +263,8 @@ impl Service {
                 let tx = self.mdns_tx.clone();
                 let ty_owned = ty.to_string();
                 let handle = tokio::spawn(async move {
-                    while let Ok(event) = receiver.recv_async().await {
+                    while let Ok(event) = receiver.recv_async().await { // WAIT: mdns-browse
+                        // WAIT: mdns-forward
                         if tx.send(MdnsInput { ty: ty_owned.clone(), event }).await.is_err() {
                             break;
                         }
@@ -359,7 +351,7 @@ impl Service {
             let count = self.gate_refs.entry(gate.topic.clone()).or_insert(0);
             *count += 1;
             if *count == 1 {
-                self.subscribe(&gate.topic).await;
+                self.subscribe(&gate.topic).await; // WAIT: mqtt-request
             }
         }
     }
@@ -371,6 +363,7 @@ impl Service {
                 if *count == 0 {
                     self.gate_refs.remove(&gate.topic);
                     self.gate_values.remove(&gate.topic);
+                    // WAIT: mqtt-request
                     if let Err(e) = self.client.unsubscribe(&gate.topic).await {
                         warn!(kind = "mqtt_unsubscribe_failed", topic = %gate.topic, error = %e,
                               "unsubscribe failed");
@@ -549,6 +542,7 @@ impl Service {
         if let Some(deadline) = self.sweep_until {
             if now >= deadline && self.inherited.is_empty() {
                 self.sweep_until = None;
+                // WAIT: mqtt-request
                 if let Err(e) =
                     self.client.unsubscribe(topics::service_filter(&self.cfg.realm)).await
                 {
@@ -579,8 +573,9 @@ impl Service {
 
     /// Graceful shutdown: goodbyes for our registrations, Active=false, but the
     /// catalog entries stay retained (a proxy bounce must not make every
-    /// service "disappear" realm-wide) — Active gating covers the gap.
-    async fn shutdown(&mut self, eventloop: &mut EventLoop) {
+    /// service "disappear" realm-wide) — Active gating covers the gap. Bounded
+    /// as a whole, with the pump polling throughout.
+    async fn shutdown(&mut self, incoming: &mut Incoming) {
         info!(kind = "proxy_shutdown", proxy = %self.cfg.proxy, "shutting down");
         for (_, entry) in self.publishes.iter() {
             if let Some(fullname) = &entry.registered {
@@ -592,22 +587,23 @@ impl Service {
             handle.abort();
         }
         // A clean disconnect does NOT fire the last-will: publish it explicitly,
-        // then drain the eventloop until the broker acks it (not a blind sleep).
-        publish_active(&self.client, &self.cfg.realm, &self.cfg.proxy, false).await;
-        let deadline = Instant::now() + Duration::from_millis(700);
-        loop {
-            let now = Instant::now();
-            if now >= deadline {
-                warn!(kind = "active_flush_timeout", "Active=false not acked before deadline");
-                break;
-            }
-            match tokio::time::timeout(deadline - now, eventloop.poll()).await {
-                Ok(Ok(Event::Incoming(Packet::PubAck(_)))) => break,
-                Ok(Ok(_)) => {}
-                Ok(Err(_)) | Err(_) => break,
-            }
+        // then disconnect, and wait until the broker closes the connection on the
+        // DISCONNECT — it has then taken Active=false, queued before it. Past the
+        // bound the process exits anyway; if the DISCONNECT never went out, the
+        // connection drops without one, and the last will says the same.
+        let (client, realm, proxy) = (&self.client, &self.cfg.realm, &self.cfg.proxy);
+        // WAIT: shutdown-flush
+        let flushed = tokio::time::timeout(SHUTDOWN_FLUSH, async {
+            publish_active(client, realm, proxy, false).await;
+            disconnect_flushed(client, incoming).await
+        })
+        .await;
+        if !matches!(flushed, Ok(true)) {
+            warn!(kind = "active_flush_timeout", "Active=false not flushed before the deadline");
         }
-        let _ = self.client.disconnect().await;
         self.mdns.shutdown();
     }
 }
+
+#[cfg(test)]
+mod tests;
