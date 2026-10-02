@@ -152,6 +152,9 @@ async fn proxy(
             error = %error,
             "cannot handle a stop signal; it will end the proxy without its shutdown"
         );
+        if logging.is_none() {
+            eprintln!("Cannot handle {signal} ({error}); it will end the proxy without its shutdown");
+        }
     }
     println!("{}", get_version());
     let code = run(options, stop).await;
