@@ -188,11 +188,15 @@ impl Service {
             // WAIT: mqtt-request
             self.subscribe(&topic).await;
         }
+        // The startup sweep listens on `Service/#` for its window. A clean-start reconnect dropped
+        // that subscription with the rest, so a reconnect inside the window makes it again.
         if self.first_connect {
             self.first_connect = false;
+            self.sweep_until = Some(Instant::now() + SWEEP_WINDOW);
+        }
+        if self.sweep_until.is_some() {
             // WAIT: mqtt-request
             self.subscribe(&topics::service_filter(&self.cfg.realm)).await;
-            self.sweep_until = Some(Instant::now() + SWEEP_WINDOW);
         }
         publish_active(&self.client, &self.cfg.realm, &self.cfg.proxy, true).await;
         self.republish_catalog(dropped).await;
@@ -281,9 +285,12 @@ impl Service {
                     && !p.payload.is_empty()
                 {
                     let key = (ty, instance_key);
-                    if !self.catalog.contains_key(&key) {
+                    if !self.catalog.contains_key(&key) && !self.inherited.contains_key(&key) {
                         debug!(kind = "sweep_inherited", ty = %key.0, instance = %key.1,
                                "inherited retained entry awaiting confirmation");
+                        // Its first deadline stands: a reconnect within the window hands the
+                        // entry over again, and a broker that keeps dropping the proxy must not
+                        // put the sweep off.
                         self.inherited.insert(key, Instant::now() + SWEEP_GRACE);
                     }
                 }

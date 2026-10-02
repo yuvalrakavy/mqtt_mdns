@@ -341,9 +341,11 @@ async fn every_connect_subscribes_then_announces_then_republishes_the_catalog() 
         active.clone(),
         catalog.clone(),
     ];
+    // Within the sweep window, which the first connect opened: `Service/#` again.
     let expected_again = vec![
         format!("subscribe {}", topics::interest_filter(&realm)),
         format!("subscribe {}", topics::publish_filter(&realm)),
+        format!("subscribe {}", topics::service_filter(&realm)),
         active,
         catalog,
     ];
@@ -438,6 +440,7 @@ async fn a_lost_publish_gets_the_models_value_again_on_the_reconnect() {
     let expected = vec![
         format!("subscribe {}", topics::interest_filter(&realm)),
         format!("subscribe {}", topics::publish_filter(&realm)),
+        format!("subscribe {}", topics::service_filter(&realm)),
         format!("publish {}=true (retained)", topics::active_topic(&realm, PROXY)),
         format!(
             "publish {}={} (retained)",
@@ -522,4 +525,55 @@ async fn a_clear_lost_with_its_connection_is_sent_again_on_the_reconnect() {
         r = run => panic!("the service ended: {r:?}"),
         () = driver => {}
     }
+}
+
+/// The startup sweep listens on `Service/#` for its window (20 s), and a clean-start reconnect
+/// drops every subscription: a reconnect inside the window must subscribe to it again, or the
+/// sweep sees nothing more of what the broker retains under this proxy's id (re-review 3, D5).
+/// Once the window has closed, a reconnect does not.
+#[tokio::test]
+async fn a_reconnect_within_the_sweep_window_subscribes_to_the_catalog_again() {
+    let (mut service, _client, mut eventloop, realm) = service_at("127.0.0.1:1");
+    let sweep = format!("subscribe {}", topics::service_filter(&realm));
+    service.on_connected(Vec::new()).await;
+    let first = queued(&mut eventloop);
+    service.on_connected(Vec::new()).await;
+    let within = queued(&mut eventloop);
+    // The window closes (the sweep ended).
+    service.sweep_until = None;
+    service.on_connected(Vec::new()).await;
+    let after = queued(&mut eventloop);
+    assert!(
+        first.contains(&sweep) && within.contains(&sweep) && !after.contains(&sweep),
+        "the sweep's subscription was queued on the first connect: {}, on a reconnect within its window: {}, after \
+         it: {} — first, within, and not after were expected",
+        first.contains(&sweep),
+        within.contains(&sweep),
+        after.contains(&sweep)
+    );
+}
+
+/// An inherited entry the broker hands over again — a reconnect within the sweep window
+/// subscribes to `Service/#` afresh — keeps its first deadline: a broker that keeps dropping the
+/// proxy would otherwise put the sweep off for as long as it flaps.
+#[tokio::test]
+async fn an_inherited_entry_handed_over_again_keeps_its_deadline() {
+    let (mut service, _client, _eventloop, realm) = service_at("127.0.0.1:1");
+    service.on_connected(Vec::new()).await;
+    let topic = topics::service_topic(&realm, TY, "Attic", PROXY);
+    let retained = || {
+        let mut p = rumqttc::v5::mqttbytes::v5::Publish::new(&topic, QoS::AtLeastOnce, r#"{"name":"Attic"}"#, None);
+        p.retain = true;
+        p
+    };
+    service.on_mqtt_publish(retained()).await;
+    let key = (TY.to_string(), "Attic".to_string());
+    let deadline = service.inherited.get(&key).copied();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    service.on_mqtt_publish(retained()).await;
+    let again = service.inherited.get(&key).copied();
+    assert!(
+        deadline.is_some() && again == deadline,
+        "an inherited entry handed over again moved its deadline from {deadline:?} to {again:?}"
+    );
 }

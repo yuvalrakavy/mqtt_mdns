@@ -437,6 +437,38 @@ argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin
 expect_text = "INFO for the first, DEBUG after"
 guard       = "reconnect_is_debug"
 
+# The sweep's subscription made on the first connect only, as before (re-review 3, D5): a reconnect
+# inside the window leaves the sweep deaf.
+[[control]]
+name        = "the_sweep_subscribes_on_the_first_connect_only"
+file        = "src/service.rs"
+anchor      = '''        if self.first_connect {
+            self.first_connect = false;
+            self.sweep_until = Some(Instant::now() + SWEEP_WINDOW);
+        }
+        if self.sweep_until.is_some() {'''
+replacement = '''        let first = self.first_connect; // CONTROL: the sweep's subscription on the first connect only
+        if self.first_connect {
+            self.first_connect = false;
+            self.sweep_until = Some(Instant::now() + SWEEP_WINDOW);
+        }
+        if first {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "a_reconnect_within_the_sweep_window"]
+expect_text = "on a reconnect within its window: false"
+guard       = "sweep_resubscribed_within_its_window"
+
+# An inherited entry handed over again takes a new deadline: a flapping broker puts the sweep off.
+[[control]]
+name        = "an_inherited_entry_takes_a_new_deadline"
+file        = "src/service.rs"
+anchor      = '''                    if !self.catalog.contains_key(&key) && !self.inherited.contains_key(&key) {'''
+replacement = '''                    if !self.catalog.contains_key(&key) {'''
+target      = "command"
+argv        = ["cargo", "test", "-q", "--target", "aarch64-apple-darwin", "--bin", "mqtt_mdns", "--", "an_inherited_entry_handed_over_again"]
+expect_text = "an inherited entry handed over again moved its deadline"
+guard       = "inherited_deadline_kept"
+
 [[control]]
 name        = "the_backlog_never_raises_its_warn"
 file        = "src/mqtt.rs"

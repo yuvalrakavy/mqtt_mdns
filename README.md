@@ -182,7 +182,8 @@ throwaway realm, so a shared broker is safe.
   connection proves alive — the broker's first answer to a keep-alive on it, not its CONNACK. A
   broker that accepts each connection and drops it (a client id another client keeps taking over,
   a broker restarting in a loop) is one outage that reaches its WARN.
-- Every CONNACK, the proxy subscribes, then announces `Active=true`, then republishes its whole
+- Every CONNACK, the proxy subscribes (to `Service/#` too while its startup sweep's window is
+  open), then announces `Active=true`, then republishes its whole
   retained catalog from its own state: a broker restarted without persistence lost it, and a
   dropped connection lost whatever it had in flight or queued (rumqttc 0.25's next connection is
   a clean start, which drops it). The pump sends none of that again — rumqttc hands the in-flight
