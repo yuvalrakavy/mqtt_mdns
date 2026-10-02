@@ -108,7 +108,7 @@ impl Backlog {
                 "MQTT message backlog ended with its connection; unread messages discarded"
             ),
             None if discarded > 0 => info!(
-                kind = "mqtt_backlog_discarded",
+                kind = "mqtt_commands_discarded",
                 discarded, "unread MQTT messages discarded with their connection"
             ),
             None => {}

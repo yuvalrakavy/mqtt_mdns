@@ -122,7 +122,7 @@ async fn shutdown_signal() {
         Ok(sigterm) => Some(sigterm),
         Err(e) => {
             warn!(
-                kind = "signal_handler_failed",
+                kind = "signal_handler_unavailable",
                 signal = "SIGTERM",
                 error = %e,
                 "cannot handle SIGTERM; it will end the proxy without its shutdown"
